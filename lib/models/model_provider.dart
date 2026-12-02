@@ -617,6 +617,7 @@ class ModelProvider {
     this.disableNonessentialTraffic = false,
     this.preserveThinking = false,
     this.promptCacheKey = true,
+    this.networkProxy = true,
     this.env = const {},
     this.headers = const {},
     this.accounts = const [],
@@ -666,6 +667,10 @@ class ModelProvider {
   /// that an upstream (or a relay before several) sends its requests where
   /// the earlier ones are cached. Off for one that refuses the field.
   final bool promptCacheKey;
+
+  /// Its requests go through the app's HTTP proxy (Settings → Network);
+  /// straight to it when off.
+  final bool networkProxy;
 
   /// More environment for Claude Code, after what is set from the above.
   final Map<String, String> env;
@@ -828,6 +833,7 @@ class ModelProvider {
     bool? disableNonessentialTraffic,
     bool? preserveThinking,
     bool? promptCacheKey,
+    bool? networkProxy,
     Map<String, String>? env,
     Map<String, String>? headers,
     List<ProviderAccount>? accounts,
@@ -851,6 +857,7 @@ class ModelProvider {
         disableNonessentialTraffic ?? this.disableNonessentialTraffic,
     preserveThinking: preserveThinking ?? this.preserveThinking,
     promptCacheKey: promptCacheKey ?? this.promptCacheKey,
+    networkProxy: networkProxy ?? this.networkProxy,
     env: env ?? this.env,
     headers: headers ?? this.headers,
     accounts: accounts ?? this.accounts,
@@ -895,6 +902,7 @@ class ModelProvider {
     if (disableNonessentialTraffic) 'disableNonessentialTraffic': true,
     if (preserveThinking) 'preserveThinking': true,
     if (!promptCacheKey) 'promptCacheKey': false,
+    if (!networkProxy) 'networkProxy': false,
     if (env.isNotEmpty) 'env': env,
     if (headers.isNotEmpty) 'headers': headers,
     if (accounts.isNotEmpty)
@@ -930,6 +938,7 @@ class ModelProvider {
       disableNonessentialTraffic: json['disableNonessentialTraffic'] == true,
       preserveThinking: json['preserveThinking'] == true,
       promptCacheKey: json['promptCacheKey'] != false,
+      networkProxy: json['networkProxy'] != false,
       env: {
         if (json['env'] case final Map env)
           for (final MapEntry(:key, :value) in env.entries)
@@ -978,6 +987,7 @@ class ModelProvider {
     ].join(','),
     disableNonessentialTraffic,
     preserveThinking,
+    networkProxy,
     env.toString(),
     headers.toString(),
   ].join('|');

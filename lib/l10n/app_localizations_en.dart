@@ -7154,6 +7154,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Sends each conversation\'s own prompt_cache_key, so the upstream (or a relay in front of several) routes its requests to where the earlier ones are cached. Turn off for an upstream that rejects the field.';
 
   @override
+  String get modelsNetworkProxy => 'Use Network Proxy';
+
+  @override
+  String get modelsNetworkProxyDescription =>
+      'Requests to this upstream go through the proxy set in Network settings. Turn off to connect directly.';
+
+  @override
   String get modelsCodexVersion => 'Codex Version';
 
   @override
@@ -7393,7 +7400,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get modelsCompactionDescription =>
-      'The model that summarizes a conversation when its context is compacted, for sessions on an upstream\'s model.';
+      'The model that summarizes a conversation when its context is compacted.';
 
   @override
   String get modelsCompactionSession => 'Session model';

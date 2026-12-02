@@ -37,7 +37,8 @@ Future<List<GeneratedImage>> generateImages(
 
 /// Asks [model] (a provider's, [modelRef], as [ModelProviders.compaction]
 /// names it) [messages] after [system], through the local proxy, its
-/// answer streamed: [onText] has each piece of its text as it comes. The call is
+/// answer streamed: [onOutput] has each piece it writes as it comes, its
+/// thoughts' too (the answer is its text alone). The call is
 /// kept (Settings → Usage) as a [requestClass] one, under the conversation
 /// [session]. Completing [cancel] gives it up, and it then throws
 /// [ModelCallCancelled]; it throws [UpstreamException] for no answer.
@@ -48,7 +49,7 @@ Future<ModelAnswer> askModel(
   int maxTokens = 20000,
   String? requestClass,
   String? session,
-  void Function(String text)? onText,
+  void Function(String text)? onOutput,
   Future<void>? cancel,
 }) => platform.askModel(
   model,
@@ -57,7 +58,7 @@ Future<ModelAnswer> askModel(
   maxTokens: maxTokens,
   requestClass: requestClass,
   session: session,
-  onText: onText,
+  onOutput: onOutput,
   cancel: cancel,
 );
 

@@ -22,5 +22,8 @@ Future<void> startNetworkProxy(
 /// The proxy now, the system's read again.
 Future<ProxyRoute> currentProxyRoute() => platform.currentProxyRoute();
 
+/// The proxy as last read, without reading it again.
+ProxyRoute lastProxyRoute() => platform.lastProxyRoute();
+
 /// How long [url] took to answer through it; throws a [ProbeFailure].
 Future<Duration> probeConnection(Uri url) => platform.probeConnection(url);

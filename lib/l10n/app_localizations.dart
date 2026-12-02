@@ -11583,6 +11583,18 @@ abstract class AppLocalizations {
   /// **'Sends each conversation\'s own prompt_cache_key, so the upstream (or a relay in front of several) routes its requests to where the earlier ones are cached. Turn off for an upstream that rejects the field.'**
   String get modelsPromptCacheKeyDescription;
 
+  /// No description provided for @modelsNetworkProxy.
+  ///
+  /// In en, this message translates to:
+  /// **'Use Network Proxy'**
+  String get modelsNetworkProxy;
+
+  /// No description provided for @modelsNetworkProxyDescription.
+  ///
+  /// In en, this message translates to:
+  /// **'Requests to this upstream go through the proxy set in Network settings. Turn off to connect directly.'**
+  String get modelsNetworkProxyDescription;
+
   /// No description provided for @modelsCodexVersion.
   ///
   /// In en, this message translates to:
@@ -12000,7 +12012,7 @@ abstract class AppLocalizations {
   /// No description provided for @modelsCompactionDescription.
   ///
   /// In en, this message translates to:
-  /// **'The model that summarizes a conversation when its context is compacted, for sessions on an upstream\'s model.'**
+  /// **'The model that summarizes a conversation when its context is compacted.'**
   String get modelsCompactionDescription;
 
   /// No description provided for @modelsCompactionSession.

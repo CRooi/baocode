@@ -137,7 +137,10 @@ class ClaudeCodeKernel
     this._codex,
     ProviderEnvironment? providerEnvironment,
     Future<bool> Function(String url)? openLink,
+    @visibleForTesting
+    Future<CompactionSource?> Function(String sessionId)? compactionSource,
   }) : _openLink = openLink ?? openExternal,
+       _compactionSource = compactionSource ?? readCompactionSource,
        _usageOffBy = usageOffBy ?? _usageOn,
        _providers = providers ?? ModelProviders.current,
        _providerEnvironment = providerEnvironment ?? providerLaunchEnvironment {
@@ -224,6 +227,10 @@ class ClaudeCodeKernel
   /// The ChatGPT providers' accounts: the app's when null.
   final CodexService? _codex;
   final ProviderEnvironment _providerEnvironment;
+
+  /// Where a session's conversation is read from to be compacted (see
+  /// [readCompactionSource]).
+  final Future<CompactionSource?> Function(String sessionId) _compactionSource;
 
   static Future<String?> _usageOn() async => null;
 
@@ -936,6 +943,31 @@ class ClaudeCodeKernel
       }
     }
     _sent[turn.id] = turn;
+    // `/compact`, with a model picked for it: BaoCode compacts, now or
+    // once the turn running ends.
+    if (compactCommand(turn.text) != null &&
+        _compactsItself &&
+        _sessionId != null &&
+        _compacting == null &&
+        _pendingCompact == null) {
+      if (_turn == null) {
+        unawaited(_compact(command: turn));
+        return;
+      }
+      _pendingCompact = turn;
+      emit(
+        ItemUpserted(
+          nextSeq,
+          turn.id,
+          UserMessageItem(
+            text: turn.text,
+            queued: true,
+            sentAt: DateTime.now(),
+          ),
+        ),
+      );
+      return;
+    }
     if (_turn != null && _running && _providerKey != _launchedProvider) {
       // Another upstream picked while a turn runs (one retrying a provider
       // out of its usage, say): the message is for it, not for the process
@@ -1926,7 +1958,12 @@ class ClaudeCodeKernel
         _translator.translate(message);
       case 'result':
         _result(message);
-        if (_compactDue) unawaited(_compact());
+        if (_pendingCompact case final command?) {
+          _pendingCompact = null;
+          unawaited(_compact(command: command));
+        } else if (_compactDue) {
+          unawaited(_compact());
+        }
       // The tools' results in: the CLI's next request is about to go, as
       // it would compact before it.
       case 'user'
@@ -2704,7 +2741,13 @@ class ClaudeCodeKernel
       final usage = await control.request('get_context_usage', {
         'detail': 'full',
       }, const Duration(seconds: 20));
-      final max = usage['maxTokens'] as int? ?? _contextWindow;
+      final reported = usage['maxTokens'] as int? ?? _contextWindow;
+      // Its own compaction off, the CLI drops the window it was started
+      // with (`--autocompact`) for the model's: the one picked stands.
+      final max = switch (_launchedWindow) {
+        final picked? when _launchedCompacting => math.min(reported, picked),
+        _ => reported,
+      };
       _contextWindow = max;
       _contextReported = true;
       // No more than the window it compacts at (the CLI reports that as
@@ -2715,26 +2758,54 @@ class ClaudeCodeKernel
         _modelWindows[model] = raw;
       }
       emitInfoChanged();
+      var segments = [
+        for (final raw in usage['categories'] as List? ?? const [])
+          if (raw is Map && raw['tokens'] is int)
+            ContextSegment(
+              '${raw['name']}',
+              raw['tokens'] as int,
+              kind: switch (raw['kind']) {
+                'free' => ContextKind.free,
+                'buffer' => ContextKind.buffer,
+                'deferred' => ContextKind.deferred,
+                _ => ContextKind.used,
+              },
+            ),
+      ];
+      // Its free space then the model's: made the window's, BaoCode's
+      // compaction's buffer beside it.
+      if (_launchedCompacting) {
+        final kept = [
+          for (final segment in segments)
+            if (segment.kind != ContextKind.free &&
+                segment.kind != ContextKind.buffer)
+              segment,
+        ];
+        final filled = kept
+            .where((segment) => segment.kind != ContextKind.deferred)
+            .fold<int>(0, (sum, segment) => sum + segment.tokens);
+        final buffer = max - _compactAt;
+        segments = [
+          ...kept,
+          ContextSegment(
+            'Autocompact buffer',
+            buffer,
+            kind: ContextKind.buffer,
+          ),
+          ContextSegment(
+            'Free space',
+            math.max(0, max - filled - buffer),
+            kind: ContextKind.free,
+          ),
+        ];
+      }
       emit(
         UsageReported(
           nextSeq,
           ContextUsage(
             window: max,
             used: usage['totalTokens'] as int? ?? 0,
-            segments: [
-              for (final raw in usage['categories'] as List? ?? const [])
-                if (raw is Map && raw['tokens'] is int)
-                  ContextSegment(
-                    '${raw['name']}',
-                    raw['tokens'] as int,
-                    kind: switch (raw['kind']) {
-                      'free' => ContextKind.free,
-                      'buffer' => ContextKind.buffer,
-                      'deferred' => ContextKind.deferred,
-                      _ => ContextKind.used,
-                    },
-                  ),
-            ],
+            segments: segments,
             detail: _contextDetail = ContextDetail.parse(
               // Its own compaction off, BaoCode's at the same point.
               _launchedCompacting
@@ -2779,6 +2850,9 @@ class ClaudeCodeKernel
   /// What the conversation's last request filled, as counted.
   int _lastUsed = 0;
 
+  /// `/compact`, sent while a turn ran: done once it ends.
+  KernelTurn? _pendingCompact;
+
   /// The compaction under way: completed to give it up.
   Completer<void>? _compacting;
 
@@ -2822,9 +2896,11 @@ class ClaudeCodeKernel
   /// Compacts the conversation with the model picked for it: the turn
   /// under way stopped ([midTurn]) and gone on with after, the messages
   /// waiting sent after. On failure the CLI compacts it instead, started
-  /// again with its own compaction on.
-  Future<void> _compact({bool midTurn = false}) async {
+  /// again with its own compaction on. Asked for by the user's [command]
+  /// (`/compact`), the compaction is that message's turn.
+  Future<void> _compact({bool midTurn = false, KernelTurn? command}) async {
     if (_compacting != null || _disposed) return;
+    final auto = command == null;
     final session = _sessionId;
     final compaction = _providers.compaction;
     final picked = _providers.resolve(_providers.compactionModel);
@@ -2838,15 +2914,19 @@ class ClaudeCodeKernel
     // Not with a message about to be taken up (it may be in the file by
     // now), nor with work in the background a stop would end, unless the
     // context is all but full: at the next pause.
-    if (!midTurn && _queued.isNotEmpty) return;
-    if (_translator.workingInBackground && _lastUsed < _contextWindow - 15000) {
+    if (auto && !midTurn && _queued.isNotEmpty) return;
+    if (auto &&
+        _translator.workingInBackground &&
+        _lastUsed < _contextWindow - 15000) {
       return;
     }
     _compactDue = false;
     final cancelled = _compacting = Completer<void>();
     final done = Completer<void>();
     _compactionDone = done.future;
-    final before = _lastUsed;
+    final before = _lastUsed > 0
+        ? _lastUsed
+        : _requests[_lastRequest]?.total ?? 0;
     // The turn under way ends here, as done so far; the CLI is stopped,
     // all it says meanwhile let go (see _receive).
     if (_turn != null) _endTurn(interrupted: false);
@@ -2854,8 +2934,18 @@ class ClaudeCodeKernel
     _queued.clear();
     _held.clear();
     // At once, for a message sent meanwhile to wait for it.
-    final id = 'compaction:${DateTime.now().microsecondsSinceEpoch}';
-    _beginTurn(id, unprompted: true);
+    final id =
+        command?.id ?? 'compaction:${DateTime.now().microsecondsSinceEpoch}';
+    _beginTurn(id, unprompted: auto);
+    if (command != null) {
+      emit(
+        ItemUpserted(
+          nextSeq,
+          id,
+          UserMessageItem(text: command.text, sentAt: DateTime.now()),
+        ),
+      );
+    }
     _translator.compacting();
     try {
       await _control?.request(
@@ -2884,7 +2974,7 @@ class ClaudeCodeKernel
       await _stopped;
       final source = cancelled.isCompleted
           ? null
-          : await readCompactionSource(session);
+          : await _compactionSource(session);
       if (cancelled.isCompleted) throw const ModelCallCancelled();
       if (source == null) throw StateError('The conversation was not found.');
       // Room for the answer, and the prompt around the conversation.
@@ -2897,10 +2987,14 @@ class ClaudeCodeKernel
             system: compactionSystem,
             messages: compactionMessages(
               compactionTranscript(source.messages, budget: budget),
+              instructions: switch (command) {
+                final command? => compactCommand(command.text),
+                null => null,
+              },
             ),
             requestClass: 'compaction',
             session: session,
-            onText: streamed,
+            onOutput: streamed,
             cancel: cancelled.future,
           );
         } on UpstreamException {
@@ -2916,7 +3010,7 @@ class ClaudeCodeKernel
       await writeCompaction(
         source.path,
         summary: answer.text,
-        auto: true,
+        auto: auto,
         preTokens: before,
         postTokens: after,
         duration: took,
@@ -2925,12 +3019,14 @@ class ClaudeCodeKernel
       emit(
         ItemUpserted(
           nextSeq,
-          id,
+          'compaction:$id',
           NoticeItem(
             NoticeKind.compaction,
-            'Conversation compacted automatically',
+            auto
+                ? 'Conversation compacted automatically'
+                : 'Conversation compacted',
             compaction: Compaction(
-              auto: true,
+              auto: auto,
               before: before,
               after: after,
               model: model,

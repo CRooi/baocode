@@ -28,7 +28,7 @@ Future<ModelAnswer> askModel(
   int maxTokens = 20000,
   String? requestClass,
   String? session,
-  void Function(String text)? onText,
+  void Function(String text)? onOutput,
   Future<void>? cancel,
 }) async => throw const UpstreamException('Not available on the web.');
 

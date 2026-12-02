@@ -160,6 +160,48 @@ void main() {
     expect(upstream.requests, isEmpty);
   });
 
+  test('an upstream kept out of the HTTP proxy is reached directly', () async {
+    await proxy.close();
+    final asked = <Uri>[];
+    proxy = ModelProxy(
+      provider: (id) => id == provider.id ? provider : null,
+      key: (_) async => 'sk-upstream',
+      // A proxy nothing answers on.
+      findProxy: (url) {
+        asked.add(url);
+        return 'PROXY 127.0.0.1:1';
+      },
+      token: 'tok',
+    );
+    upstream.reply = (_) => (
+      200,
+      [
+        'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}',
+        '',
+        'data: [DONE]',
+      ],
+    );
+    final body = {
+      'model': 'gpt-5',
+      'stream': true,
+      'max_tokens': 10,
+      'messages': [
+        {'role': 'user', 'content': 'hi'},
+      ],
+    };
+    const auth = {'authorization': 'Bearer tok'};
+    await post(await messages(), body, headers: auth);
+    expect(upstream.requests, isEmpty);
+    expect(asked, isNotEmpty);
+
+    provider = provider.copyWith(networkProxy: false);
+    asked.clear();
+    final answer = await post(await messages(), body, headers: auth);
+    expect(answer.status, 200);
+    expect(upstream.requests, hasLength(1));
+    expect(asked, isEmpty);
+  });
+
   test('counts tokens itself, as an estimate', () async {
     final answer = await post(
       await messages('/count_tokens'),

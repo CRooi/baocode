@@ -26,6 +26,7 @@ import '../../models/model_providers.dart';
 import '../../models/model_runtime.dart';
 import '../../models/provider_model_picker.dart';
 import '../../models/upstream.dart';
+import '../../network/network_proxy.dart' show lastProxyRoute;
 import '../../theme/app_theme.dart';
 import '../../theme/codicons.dart';
 import '../../theme/workbench_theme.dart' show themeColors;
@@ -1769,6 +1770,16 @@ class _ProviderSettingsPageState extends State<ProviderSettingsPage> {
     final auth = _authName(context, provider.auth);
     final protocols = provider.protocols;
     return [
+      // With a proxy set; or off, to turn it on again.
+      if (!provider.protocol.usesAccounts &&
+          (!lastProxyRoute().direct || !provider.networkProxy))
+        SettingsSwitchRow(
+          label: l10n.modelsNetworkProxy,
+          description: l10n.modelsNetworkProxyDescription,
+          value: provider.networkProxy,
+          onChanged: (value) =>
+              unawaited(_save(_providerNow.copyWith(networkProxy: value))),
+        ),
       if (protocols.contains(ProviderProtocol.anthropic))
         SettingsRow(
           label: l10n.modelsAuth,

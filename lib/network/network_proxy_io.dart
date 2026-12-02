@@ -251,4 +251,6 @@ Future<void> startNetworkProxy(
 
 Future<ProxyRoute> currentProxyRoute() => NetworkProxy.instance.resolve();
 
+ProxyRoute lastProxyRoute() => NetworkProxy.instance.current;
+
 Future<Duration> probeConnection(Uri url) => NetworkProxy.instance.probe(url);

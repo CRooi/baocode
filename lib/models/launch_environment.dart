@@ -46,6 +46,11 @@ Map<String, String> launchEnvironment({
       token = key ?? '';
     }
   }
+  final bypass = [
+    if (proxied) ...['127.0.0.1', 'localhost'],
+    if (!proxied && !provider.networkProxy && provider.host.isNotEmpty)
+      provider.host,
+  ];
   final roles = provider.roles;
   // This upstream's own model by its id; another's as it is picked.
   String? role(String? value) => switch (parseModelRef(value)) {
@@ -76,13 +81,16 @@ Map<String, String> launchEnvironment({
     // What each request is for (a subagent's, a compaction), for the
     // calls kept: the proxy does not pass it on.
     if (recordUsage) UsageHeaders.gatewayHintsVariable: '1',
-    // The proxy is on this machine: never through the user's HTTP proxy.
-    if (proxied)
-      'NO_PROXY': [
-        if (noProxy case final list? when list.trim().isNotEmpty) list.trim(),
-        '127.0.0.1',
-        'localhost',
-      ].join(','),
+    // The proxy is on this machine: never through the user's HTTP proxy;
+    // nor the upstream, spoken to directly, when it is not to be. Both
+    // spellings, as some programs read the one and some the other.
+    if (bypass.isNotEmpty)
+      for (final name in const ['NO_PROXY', 'no_proxy'])
+        name: [
+          if (noProxy case final list? when list.trim().isNotEmpty)
+            list.trim(),
+          ...bypass,
+        ].join(','),
     // A provider spoken to directly carries its own headers in Claude
     // Code's variable (a proxied one goes through the proxy, which sets
     // them itself): `Name: Value` a line, only the names that may be set.

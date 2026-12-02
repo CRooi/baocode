@@ -1112,6 +1112,34 @@ void main() {
       );
     });
 
+    test('an upstream spoken to directly is kept out of the HTTP proxy when '
+        'it is not to go through it', () {
+      const provider = ModelProvider(
+        id: 'a',
+        name: 'A',
+        baseUrl: 'https://api.example.com/anthropic',
+      );
+      final through = launchEnvironment(
+        provider: provider,
+        model: 'm',
+        noProxy: 'corp.example',
+      );
+      expect(through.containsKey('NO_PROXY'), isFalse);
+      final direct = launchEnvironment(
+        provider: provider.copyWith(networkProxy: false),
+        model: 'm',
+        noProxy: 'corp.example',
+      );
+      expect(direct['NO_PROXY'], 'corp.example,api.example.com');
+      expect(direct['no_proxy'], 'corp.example,api.example.com');
+      expect(
+        ModelProvider.fromJson(
+          provider.copyWith(networkProxy: false).toJson(),
+        )!.networkProxy,
+        isFalse,
+      );
+    });
+
     test('subagents on another upstream take an Anthropic session through '
         'the proxy, their model as its ref', () {
       const provider = ModelProvider(

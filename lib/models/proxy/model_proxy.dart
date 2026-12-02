@@ -112,12 +112,18 @@ class ModelProxy {
     return server;
   }
 
-  Future<HttpClient> _upstream() async {
-    if (_client case final client?) return client;
-    return _client = HttpClient()
+  /// For an upstream kept out of the HTTP proxy
+  /// ([ModelProvider.networkProxy] off).
+  HttpClient? _directClient;
+
+  Future<HttpClient> _upstream(ModelProvider provider) async {
+    final proxied = provider.networkProxy && _findProxy != null;
+    if (proxied ? _client : _directClient case final client?) return client;
+    final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30)
       ..idleTimeout = const Duration(seconds: 30)
-      ..findProxy = _findProxy ?? (_) => 'DIRECT';
+      ..findProxy = proxied ? _findProxy : (_) => 'DIRECT';
+    return proxied ? _client = client : _directClient = client;
   }
 
   Future<void> close() async {
@@ -128,6 +134,8 @@ class ModelProxy {
     _sockets = null;
     _client?.close(force: true);
     _client = null;
+    _directClient?.close(force: true);
+    _directClient = null;
   }
 
   // --- A request -----------------------------------------------------------
@@ -447,7 +455,7 @@ class ModelProxy {
       if (url == null) {
         return _fail(response, 400, '${provider.name} has no valid base URL');
       }
-      final client = await _upstream();
+      final client = await _upstream(provider);
       final upstreamRequest = await client.postUrl(url);
       final key = await _key(provider.id);
       upstreamHeaders(provider, key).forEach(upstreamRequest.headers.set);
@@ -613,7 +621,7 @@ class ModelProxy {
       request.uri.query,
     ].where((query) => query.isNotEmpty).join('&');
     final url = query.isEmpty ? path : path.replace(query: query);
-    final client = await _upstream();
+    final client = await _upstream(provider);
     final upstreamRequest = await client.postUrl(url);
     final key = await _key(provider.id);
     upstreamHeaders(provider, key).forEach(upstreamRequest.headers.set);
@@ -714,7 +722,7 @@ class ModelProxy {
       session: session,
       model: modelId,
     );
-    final client = await _upstream();
+    final client = await _upstream(provider);
     final tried = <String>{};
     var stripped = false;
     String? lastError;

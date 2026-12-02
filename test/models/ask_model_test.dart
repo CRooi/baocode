@@ -64,7 +64,7 @@ void main() {
       ],
       requestClass: 'compaction',
       session: 's1',
-      onText: pieces.add,
+      onOutput: pieces.add,
     );
     expect(answer.text, 'The summary');
     expect(pieces, ['The ', 'summary']);

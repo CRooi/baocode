@@ -6715,6 +6715,12 @@ class AppLocalizationsZh extends AppLocalizations {
       '为每个对话发送独立的 prompt_cache_key，让上游（或背后有多个后端的中转站）把同一对话的请求路由到已缓存的位置。上游不接受该字段时请关闭。';
 
   @override
+  String get modelsNetworkProxy => '使用网络代理';
+
+  @override
+  String get modelsNetworkProxyDescription => '向这个上游发送的请求经过“网络”设置中的代理。关闭后直接连接。';
+
+  @override
   String get modelsCodexVersion => 'Codex 版本';
 
   @override
@@ -6946,7 +6952,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get modelsCompaction => '压缩模型';
 
   @override
-  String get modelsCompactionDescription => '压缩对话上下文时使用的模型，对使用上游模型的会话生效。';
+  String get modelsCompactionDescription => '压缩对话上下文时使用的模型。';
 
   @override
   String get modelsCompactionSession => '跟随会话模型';

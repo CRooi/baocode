@@ -65,7 +65,7 @@ Future<List<RemoteModel>> listUpstreamModels(
   final route = await NetworkProxy.instance.resolve();
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
-    ..findProxy = route.findProxy;
+    ..findProxy = provider.networkProxy ? route.findProxy : (_) => 'DIRECT';
   try {
     // The first that lists any; else none, when one answered (the others,
     // guesses at where the list is, may refuse a key that is right: their
@@ -195,7 +195,7 @@ Future<ModelAnswer> askModel(
   int maxTokens = 20000,
   String? requestClass,
   String? session,
-  void Function(String text)? onText,
+  void Function(String text)? onOutput,
   Future<void>? cancel,
 }) async {
   final ref = parseModelRef(model);
@@ -266,7 +266,12 @@ Future<ModelAnswer> askModel(
           'delta': {'type': 'text_delta', 'text': final String delta},
         }:
           text.write(delta);
-          onText?.call(delta);
+          onOutput?.call(delta);
+        case {
+          'type': 'content_block_delta',
+          'delta': {'type': 'thinking_delta', 'thinking': final String delta},
+        }:
+          onOutput?.call(delta);
         case {'type': 'message_delta', 'usage': final Map usage}:
           output = _tokens(usage, 'output_tokens') ?? output;
           input = _tokens(usage, 'input_tokens') ?? input;

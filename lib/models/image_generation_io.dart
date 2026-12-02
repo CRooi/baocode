@@ -37,7 +37,7 @@ class ImageGenerator {
     final route = await NetworkProxy.instance.resolve();
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30)
-      ..findProxy = route.findProxy;
+      ..findProxy = provider.networkProxy ? route.findProxy : (_) => 'DIRECT';
     try {
       final images = switch ((provider.protocol, model.kind)) {
         (ProviderProtocol.codex, _) => await _codex(

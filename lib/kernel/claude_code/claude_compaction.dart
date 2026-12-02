@@ -46,14 +46,27 @@ const compactionSystem =
     'agent, for the work to go on from.';
 
 /// The one message the model writes the summary of [transcript] (see
-/// [compactionTranscript]) for.
-List<Map<String, Object?>> compactionMessages(String transcript) => [
+/// [compactionTranscript]) for, with what the user asked of it
+/// ([instructions], `/compact`'s).
+List<Map<String, Object?>> compactionMessages(
+  String transcript, {
+  String? instructions,
+}) => [
   {
     'role': 'user',
     'content':
-        '<conversation>\n$transcript</conversation>\n\n${compactPrompt()}',
+        '<conversation>\n$transcript</conversation>\n\n'
+        '${compactPrompt(instructions)}',
   },
 ];
+
+/// What `/compact` asks of the summary, when [text] is that command (an
+/// empty string for nothing asked); null for any other message.
+String? compactCommand(String text) =>
+    switch (RegExp(r'^/compact(?:\s+([\s\S]*))?$').firstMatch(text.trim())) {
+      final match? => (match[1] ?? '').trim(),
+      null => null,
+    };
 
 /// [messages] (as the Messages API takes them) written out as one text, a
 /// part a message: for any model to read, whatever it speaks, without the
