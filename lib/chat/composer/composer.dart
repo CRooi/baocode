@@ -47,6 +47,7 @@ import '../../ide/ide_spinning.dart';
 import '../../theme/codicons.dart';
 import '../../ide/file_service.dart' show IdeFileService;
 import '../../ide/ide_notifications.dart';
+import 'list_numbering.dart';
 import 'remote_drops.dart';
 
 /// An open query: a /command's (a slash starting a word), or a mention's
@@ -405,6 +406,7 @@ class ChatComposerState extends State<ChatComposer>
     _padTrailingTokens();
     _images = _referredImages();
     _hasContent = _controller.text.trim().isNotEmpty;
+    _numberedText = _controller.text;
     _controller.addListener(_handleEditorChanged);
     _focusNode.addListener(_handleFocusChanged);
     widget.draft?.addListener(_handleDraftChanged);
@@ -904,8 +906,9 @@ class ChatComposerState extends State<ChatComposer>
 
   void _handleEditorChanged() {
     // The placeholder of a drag coming and going: not the user's edit.
-    if (_ghosting) return;
+    if (_ghosting || _renumbering) return;
     if (_padTrailingTokens()) return; // Re-entered with the fixed text.
+    _renumberLists();
     _images = _referredImages();
     _saveDraft();
     final text = _controller.text;
@@ -1201,6 +1204,36 @@ class ChatComposerState extends State<ChatComposer>
     }
     _controller.breakUndo();
     return true;
+  }
+
+  /// The text the numbered lists were last put in order in.
+  late String _numberedText;
+  bool _renumbering = false;
+
+  /// After an edit, the numbered lists counting on by one again
+  /// ([renumberedLists]), part of the edit's step of Undo's. Not after an
+  /// Undo (the text as it was), nor while an input method composes.
+  void _renumberLists() {
+    final before = _numberedText;
+    final text = _controller.text;
+    _numberedText = text;
+    if (before == text ||
+        !ListContinuationSetting.current() ||
+        _controller.isComposing ||
+        _controller.canRedo) {
+      return;
+    }
+    final edits = renumberedLists(before, text);
+    if (edits.isEmpty) return;
+    _renumbering = true;
+    try {
+      for (final edit in edits.reversed) {
+        _controller.amend(edit.start, edit.end, edit.text);
+      }
+    } finally {
+      _renumbering = false;
+    }
+    _numberedText = _controller.text;
   }
 
   bool get _caretAtStart {
