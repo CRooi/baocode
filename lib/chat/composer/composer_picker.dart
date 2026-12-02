@@ -46,6 +46,7 @@ class ComposerPicker extends StatefulWidget {
     this.submenuOf,
     this.checks,
     this.emphasized = false,
+    this.foreground,
     this.title,
     this.tooltip,
     this.menuWidth = 248,
@@ -57,6 +58,7 @@ class ComposerPicker extends StatefulWidget {
     this.refreshGroup,
     this.refreshTooltip,
     this.refreshFailed,
+    this.alwaysShowGroups = false,
   }) : assert(settingsOf == null || submenuOf == null);
 
   final List<KernelOption> options;
@@ -94,6 +96,10 @@ class ComposerPicker extends StatefulWidget {
   /// Draws a filled pill, used for the mode picker.
   final bool emphasized;
 
+  /// Its label's color, where not cautioned: [AppColors.textMuted] (as the
+  /// composer's) by default.
+  final Color? foreground;
+
   /// Heads the menu, e.g. the question its options answer.
   final String? title;
 
@@ -123,6 +129,10 @@ class ComposerPicker extends StatefulWidget {
   final String? refreshGroup;
   final String? refreshTooltip;
   final String Function(String error)? refreshFailed;
+
+  /// Shows group headings even when all options share a single group (so a
+  /// lone custom upstream such as Antigravity is still named above its models).
+  final bool alwaysShowGroups;
 
   /// Options from which the search shows.
   static const searchFrom = 10;
@@ -193,15 +203,21 @@ class ComposerPickerState extends State<ComposerPicker> {
       if (!_collapsedAt(i)) i,
   ];
 
-  /// Headings only when there is more than one group to tell apart.
-  bool get _grouped =>
+  /// Whether there is more than one group to tell apart (and collapse).
+  bool get _hasMultipleGroups =>
       {for (final option in widget.options) option.group?.id}.length > 1;
+
+  /// Headings when there is more than one group, or when [ComposerPicker.alwaysShowGroups]
+  /// keeps a lone named group visible.
+  bool get _grouped =>
+      _hasMultipleGroups ||
+      (widget.alwaysShowGroups && widget.options.any((o) => o.group != null));
 
   /// The groups collapsed under their headings, by id: open again as the
   /// menu is, until the picker goes.
   final Set<String> _collapsed = {};
 
-  bool get _collapses => _query.trim().isEmpty && _grouped;
+  bool get _collapses => _query.trim().isEmpty && _hasMultipleGroups;
 
   bool _collapsedAt(int index) =>
       _collapses && _collapsed.contains(widget.options[index].group?.id);
@@ -460,6 +476,7 @@ class ComposerPickerState extends State<ComposerPicker> {
 
   /// Picks option [index]; one with a submenu opens it, as → does.
   void _select(int index) {
+    if (!_open) return;
     if (widget.submenuOf != null) {
       if (_settingsFor(index).isNotEmpty) {
         _highlighted = index;
@@ -469,6 +486,13 @@ class ComposerPickerState extends State<ComposerPicker> {
     }
     _setOpen(false);
     widget.onSelected(widget.options[index]);
+  }
+
+  void _submitHighlighted() {
+    final visible = _visible;
+    if (visible.isNotEmpty) {
+      _select(visible.contains(_highlighted) ? _highlighted : visible.first);
+    }
   }
 
   /// The settings shown, if any.
@@ -597,6 +621,10 @@ class ComposerPickerState extends State<ComposerPicker> {
 
   KeyEventResult? _handleKey(KeyEvent event) {
     if (event is KeyUpEvent) return null;
+    // An input method composing in the search line: its keys (Enter picks
+    // a candidate, Esc drops them), also as they come back up through the
+    // input the picker belongs to.
+    if (_composing) return null;
     final key = event.logicalKey;
     if (_setting case final setting?) return _handleSettingKey(event, setting);
     final visible = _visible;
@@ -614,9 +642,7 @@ class ComposerPickerState extends State<ComposerPicker> {
       if (!_openSettings()) return null;
     } else if (key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter) {
-      if (event is KeyDownEvent && count > 0) {
-        _select(visible.contains(_highlighted) ? _highlighted : visible.first);
-      }
+      if (event is KeyDownEvent) _submitHighlighted();
     } else if (key == LogicalKeyboardKey.escape) {
       // Typed: the search is cleared first.
       if (event is KeyDownEvent) {
@@ -661,9 +687,16 @@ class ComposerPickerState extends State<ComposerPicker> {
     if (!_searchFocus.hasFocus) _searchFocus.requestFocus();
   }
 
+  /// Whether an input method is composing text in the search line.
+  bool get _composing {
+    final composing = _searchText.value.composing;
+    return _searchFocus.hasFocus && composing.isValid && !composing.isCollapsed;
+  }
+
   /// A key in the focused search line: the menu's (↑↓, Enter, Esc; all
   /// of them in the settings), the rest the line's own.
   KeyEventResult _handleSearchKey(KeyEvent event) {
+    if (_composing) return KeyEventResult.ignored;
     final key = event.logicalKey;
     // Back to the input: the focus does not go on out of the menu.
     if (key == LogicalKeyboardKey.tab) {
@@ -800,9 +833,8 @@ class ComposerPickerState extends State<ComposerPicker> {
     final emphasized = widget.emphasized;
     final color = widget.selected.caution
         ? AppColors.caution
-        : emphasized
-        ? AppColors.text
-        : AppColors.textMuted;
+        : widget.foreground ??
+              (emphasized ? AppColors.text : AppColors.textMuted);
     return AnimatedContainer(
       duration: const Duration(milliseconds: 120),
       height: 22,
@@ -1207,6 +1239,7 @@ class ComposerPickerState extends State<ComposerPicker> {
               controller: _searchText,
               focusNode: _searchFocus,
               placeholder: widget.searchPlaceholder!,
+              onSubmitted: (_) => _submitHighlighted(),
             ),
           if (matching.isEmpty)
             Padding(
@@ -1395,11 +1428,13 @@ class _SearchLine extends StatelessWidget {
     required this.controller,
     required this.focusNode,
     required this.placeholder,
+    this.onSubmitted,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
   final String placeholder;
+  final ValueChanged<String>? onSubmitted;
 
   static const _style = TextStyle(fontSize: 12.5, height: 1.2);
 
@@ -1468,6 +1503,7 @@ class _SearchLine extends StatelessWidget {
                       backgroundCursorColor: AppColors.textFaint,
                       selectionColor: themeColors['editor.selectionBackground'],
                       maxLines: 1,
+                      onSubmitted: onSubmitted,
                     ),
                   ),
                 ],

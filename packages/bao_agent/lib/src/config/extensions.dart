@@ -161,7 +161,9 @@ class PromptCommand {
   final List<String> allowedTools;
   final String? model;
 
-  /// Whether the model may use it (the Skill tool).
+  /// Whether the model may use it (the Skill tool): a skill unless its
+  /// SKILL.md says not (`disable-model-invocation: true`); a command only
+  /// where its file says it may (`disable-model-invocation: false`).
   final bool modelInvocable;
 
   /// Whether the user can run it by name.
@@ -315,9 +317,9 @@ List<PromptCommand> _commands(String folder, String source, Plugin? plugin) {
         argumentHint: front.string('argument-hint'),
         allowedTools: front.list('allowed-tools') ?? const [],
         model: front.string('model'),
-        modelInvocable:
-            !(front.flag('disable-model-invocation') ?? false) &&
-            front.string('description') != null,
+        // A command is the user's to run: taken up by the model, its body
+        // reads as the user's asking. Only one whose file says so.
+        modelInvocable: front.flag('disable-model-invocation') == false,
         plugin: plugin,
       ),
     );
@@ -329,9 +331,15 @@ List<PromptCommand> _skills(String folder, String source, Plugin? plugin) {
   final dir = Directory(folder);
   if (!dir.existsSync()) return const [];
   final out = <PromptCommand>[];
-  final entries =
-      dir.listSync(followLinks: true).whereType<Directory>().toList()
-        ..sort((a, b) => a.path.compareTo(b.path));
+  final entries = [
+    for (final entry in dir.listSync(followLinks: true))
+      if (entry is Directory)
+        entry
+      // One the listing could not follow (a Windows junction or link to a
+      // folder, as some skill managers install them), followed once more.
+      else if (entry is Link && FileSystemEntity.isDirectorySync(entry.path))
+        Directory(entry.path),
+  ]..sort((a, b) => a.path.compareTo(b.path));
   for (final skillDir in entries) {
     final file = File(p.join(skillDir.path, 'SKILL.md'));
     if (!file.existsSync()) continue;

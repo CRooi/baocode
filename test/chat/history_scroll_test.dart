@@ -7,7 +7,9 @@ import 'package:baocode/chat/chat_models.dart';
 import 'package:baocode/chat/chat_session.dart';
 import 'package:baocode/chat/composer/composer_draft.dart';
 import 'package:baocode/chat/reply_scroll.dart';
+import 'package:baocode/chat/widgets/command_step.dart';
 import 'package:baocode/theme/app_theme.dart';
+import 'package:baocode/theme/pixel_snapped_text_scaler.dart';
 
 /// A conversation held in a list, changed by hand.
 class _Feed extends ChangeNotifier implements ChatFeed {
@@ -107,6 +109,66 @@ Finder _text(String text) => find.textContaining(text, findRichText: true);
 const _frame = Duration(microseconds: 16667);
 
 void main() {
+  testWidgets(
+    'expanded command output has a draggable scrollbar on hover',
+    (tester) async {
+      final feed = _Feed([
+        UserMessageItem(text: 'Check the output'),
+        TerminalItem(
+          command: 'git status',
+          description: 'Scroll the output',
+          output: List.generate(100, (i) => 'output line $i').join('\n'),
+        ),
+        AssistantTextItem(List.filled(30, 'After the command.').join('\n')),
+      ]);
+      addTearDown(feed.dispose);
+      await _pump(tester, feed);
+      final outer = _position(tester);
+      outer.jumpTo(0);
+      await tester.pumpAndSettle();
+      await tester.tap(_text('Ran Scroll the output'));
+      await tester.pumpAndSettle();
+      outer.jumpTo(0);
+      await tester.pumpAndSettle();
+      final view = find.descendant(
+        of: find.byType(CommandStep),
+        matching: find.byType(Scrollable),
+      );
+      final inner = tester.state<ScrollableState>(view).position;
+      expect(inner.maxScrollExtent, greaterThan(0));
+      expect(outer.maxScrollExtent, greaterThan(0));
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      await mouse.moveTo(tester.getCenter(view));
+      await tester.pumpAndSettle();
+      final bar = find.descendant(
+        of: find.byType(CommandStep),
+        matching: find.byType(Scrollbar),
+      );
+      expect(bar, findsOneWidget);
+      final widget = tester.widget<Scrollbar>(bar);
+      expect(widget.thumbVisibility, isTrue);
+      expect(widget.controller!.position, same(inner));
+      final outside = outer.pixels;
+      final bounds = tester.getRect(bar);
+      await tester.dragFrom(
+        Offset(bounds.right - 4, bounds.top + 18),
+        Offset(0, bounds.height - 36),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(inner.pixels, closeTo(inner.maxScrollExtent, 1));
+      expect(outer.pixels, outside);
+      await mouse.removePointer();
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+      TargetPlatform.linux,
+    }),
+  );
+
   testWidgets('a conversation shown again is where it was left: read up '
       'from its end, there; at its end, followed (#215)', (tester) async {
     final feed = _Feed([for (var n = 0; n < 40; n++) ..._turn(n)]);
@@ -503,4 +565,48 @@ void main() {
 
     expect(_position(tester).pixels, pixels);
   });
+
+  testWidgets(
+    'under Windows zoom, streaming bottom-anchor snaps to whole device pixels',
+    (tester) async {
+      const dpr = 0.9;
+      tester.view.physicalSize = const Size(1000, 700);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final items = <ChatItem>[
+        ..._turn(0),
+        UserMessageItem(text: 'Streaming turn'),
+        AssistantTextItem('Line 1'),
+      ];
+      final feed = _Feed(items, streaming: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(),
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(1000 / dpr, 700 / dpr),
+              devicePixelRatio: dpr,
+              textScaler: PixelSnappedTextScaler(TextScaler.noScaling, dpr),
+            ),
+            child: Scaffold(body: ChatHistoryView(feed: feed)),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      for (var line = 2; line <= 6; line++) {
+        feed.update([
+          ...items,
+          AssistantTextItem(
+            List.generate(line, (i) => 'Streamed line $i').join('\n\n'),
+          ),
+        ], streaming: true);
+        await tester.pump();
+        final pixels = _position(tester).pixels;
+        final physical = pixels * dpr;
+        expect(physical, closeTo(physical.roundToDouble(), 1e-6));
+      }
+    },
+  );
 }

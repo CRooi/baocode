@@ -722,6 +722,54 @@ void main() {
     );
   });
 
+  testWidgets('text quoted from the conversation goes in as tags after what '
+      'is typed; By the Way makes the message a /btw, once', (tester) async {
+    ComposerMessage? asked;
+    final session = ChatSession(historyCount: 16);
+    addTearDown(session.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: ChatScreen(
+          session: session,
+          onSideQuestion: (message) => asked = message,
+        ),
+      ),
+    );
+    await tester.pump();
+    await typeText(tester, 'why');
+    final controller = composerController(tester);
+
+    session.draft.insertQuote('line one\nline two');
+    await tester.pump();
+    expect(session.draft.pendingQuotes, isEmpty);
+    expect(composerPlainText(controller.text), 'why [Quote #1] ');
+
+    session.draft.insertQuote('more', aside: true);
+    await tester.pump();
+    expect(
+      composerPlainText(controller.text),
+      '/btw why [Quote #1] [Quote #2] ',
+    );
+    // The caret after the tags, for the question.
+    expect(controller.selection.baseOffset, controller.length);
+
+    session.draft.insertQuote('again', aside: true);
+    await tester.pump();
+    expect(
+      composerPlainText(controller.text),
+      '/btw why [Quote #1] [Quote #2] [Quote #3] ',
+    );
+
+    await pressKey(tester, LogicalKeyboardKey.enter);
+    expect(session.itemCount, 16, reason: 'asked beside, not here');
+    expect(
+      asked?.text,
+      'why [Quote #1] [Quote #2] [Quote #3]'
+      '${codeAppendix(const [PastedText(number: 1, text: 'line one\nline two', quoted: true), PastedText(number: 2, text: 'more', quoted: true), PastedText(number: 3, text: 'again', quoted: true)])}',
+    );
+  });
+
   testWidgets('accepting a suggestion inserts exactly one space', (
     tester,
   ) async {
@@ -1899,6 +1947,7 @@ void main() {
       await reveal(tester, '第 3 轮');
       await reveal(tester, '第 2 轮');
       final list = tester.getRect(find.byType(SuperListView));
+      final inset = chatGutter(list.width);
       final position = tester
           .state<ScrollableState>(
             find
@@ -1930,7 +1979,7 @@ void main() {
       position.jumpTo(position.pixels + 60);
       await tester.pump();
       expect(stuck.hitTestable(), findsOneWidget);
-      expect(tester.getTopLeft(stuck).dy, list.top + 8);
+      expect(tester.getTopLeft(stuck).dy, list.top + inset);
       final stuckAt = position.pixels;
 
       // The next message, arriving, pushes it up: the copy's fade ends at it.
@@ -1946,7 +1995,7 @@ void main() {
         tester.getTopLeft(bubble('第 3 轮')).dy,
         closeTo(list.top + 40, 0.01),
       );
-      expect(tester.getTopLeft(stuck).dy, lessThan(list.top + 8));
+      expect(tester.getTopLeft(stuck).dy, lessThan(list.top + inset));
       expect(tester.getBottomLeft(stuck).dy + 16, closeTo(list.top + 40, 0.01));
 
       // Clicked, it opens the message to edit, stuck to the top in its place.
@@ -1971,6 +2020,7 @@ void main() {
       // The editor opens over a moment.
       await tester.pump(const Duration(milliseconds: 300));
       final list = tester.getRect(find.byType(SuperListView));
+      final inset = chatGutter(list.width);
       final composer = find.descendant(
         of: find.byType(ChatHistoryView),
         matching: find.byType(ChatComposer),
@@ -1991,12 +2041,12 @@ void main() {
       await tester.pump();
       final start = position.pixels;
       final inPlace = tester.getTopLeft(composer).dy;
-      expect(inPlace, greaterThan(list.top + 8));
+      expect(inPlace, greaterThan(list.top + inset));
 
       // Scrolled past: pinned just below the top of the list.
       position.jumpTo(position.maxScrollExtent);
       await tester.pump();
-      expect(tester.getTopLeft(composer).dy, list.top + 8);
+      expect(tester.getTopLeft(composer).dy, list.top + inset);
       // Still usable there: the wheel over it scrolls the list.
       final wheel = TestPointer(7, PointerDeviceKind.mouse);
       wheel.hover(tester.getCenter(composer));

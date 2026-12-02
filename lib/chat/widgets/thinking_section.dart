@@ -6,10 +6,11 @@ import 'package:flutter/material.dart';
 import '../../base/smooth_scroll.dart';
 import '../../l10n/l10n.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/pixel_snapped_text_scaler.dart';
 import '../chat_display_settings.dart';
+import '../selection/chat_selection.dart' show ChatSelectionHold;
 import 'agent_step.dart' show AgentStep;
 import 'edge_fade_mask.dart';
-import 'finite_selection_edges.dart';
 import 'inline_code.dart';
 import 'live_selectable_text.dart';
 import 'step_header.dart';
@@ -131,6 +132,19 @@ class _ThinkingSectionState extends State<ThinkingSection> {
   void initState() {
     super.initState();
     _syncClock();
+    ChatSelectionHold.held.addListener(_heldChanged);
+  }
+
+  /// New lines come in while a press that selects is held: followed once
+  /// it is let go (not meanwhile, see [ChatSelectionHold]).
+  bool _followWhenLetGo = false;
+
+  void _heldChanged() {
+    if (ChatSelectionHold.held.value || !_followWhenLetGo) return;
+    _followWhenLetGo = false;
+    if (!_scrollController.hasClients) return;
+    final position = _scrollController.position;
+    position.jumpTo(position.maxScrollExtent);
   }
 
   /// A summarized thought's title and body, or null for a thought in full.
@@ -148,7 +162,14 @@ class _ThinkingSectionState extends State<ThinkingSection> {
     // Follow new lines, unless scrolled up to read earlier ones (or a wheel
     // is taking it there).
     final position = _scrollController.position;
-    if (_scrollController.headedTo < position.maxScrollExtent - 2) return;
+    if (!_followWhenLetGo &&
+        _scrollController.headedTo < position.maxScrollExtent - 2) {
+      return;
+    }
+    if (ChatSelectionHold.held.value) {
+      _followWhenLetGo = true;
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
       final position = _scrollController.position;
@@ -158,6 +179,7 @@ class _ThinkingSectionState extends State<ThinkingSection> {
 
   @override
   void dispose() {
+    ChatSelectionHold.held.removeListener(_heldChanged);
     _clock?.cancel();
     _scrollController.dispose();
     super.dispose();
@@ -178,6 +200,10 @@ class _ThinkingSectionState extends State<ThinkingSection> {
 
   @override
   Widget build(BuildContext context) {
+    final textStyle = PixelSnappedTextScaler.snapLineHeight(
+      _textStyle,
+      MediaQuery.textScalerOf(context),
+    );
     // Full width: the history centers each item in its column, and the text
     // alone would not fill it.
     return SizedBox(
@@ -197,10 +223,10 @@ class _ThinkingSectionState extends State<ThinkingSection> {
                     width: double.infinity,
                     margin: const EdgeInsets.only(top: 6, bottom: 2),
                     child: _streaming
-                        ? _buildLiveText()
+                        ? _buildLiveText(textStyle)
                         // Its selection a line high, as the reply's.
                         : InlineCodeText(
-                            TextSpan(text: _text, style: _textStyle),
+                            TextSpan(text: _text, style: textStyle),
                           ),
                   )
                 : const SizedBox(width: double.infinity),
@@ -242,7 +268,7 @@ class _ThinkingSectionState extends State<ThinkingSection> {
     );
   }
 
-  Widget _buildLiveText() {
+  Widget _buildLiveText(TextStyle textStyle) {
     return ConstrainedBox(
       constraints: const BoxConstraints(maxHeight: _liveMaxHeight),
       child: NotificationListener<Notification>(
@@ -258,12 +284,10 @@ class _ThinkingSectionState extends State<ThinkingSection> {
             child: SingleChildScrollView(
               controller: _scrollController,
               // Selectable text that keeps its selection as it grows.
-              child: FiniteSelectionEdges(
-                child: WheelLatch(
-                  child: SizedBox(
-                    width: double.infinity,
-                    child: LiveSelectableText(_text, style: _textStyle),
-                  ),
+              child: WheelLatch(
+                child: SizedBox(
+                  width: double.infinity,
+                  child: LiveSelectableText(_text, style: textStyle),
                 ),
               ),
             ),

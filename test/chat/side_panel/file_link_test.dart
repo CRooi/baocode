@@ -1,3 +1,4 @@
+import 'package:bao_remote/acp.dart' show AgyLaunchOptions;
 import 'package:baocode/chat/side_panel/file_link.dart';
 import 'package:baocode/chat/widgets/markdown_view.dart';
 import 'package:baocode/kernel/claude_code/claude_code_transport.dart';
@@ -80,6 +81,20 @@ void main() {
         FileLink.parseHref('file:///C:/p/a.dart'),
         const FileLink('C:/p/a.dart'),
       );
+      // A Windows model's, after the prompt's `/absolute/path`: opened as
+      // `\D:\Desktop\…`, not found, before.
+      expect(
+        FileLink.parseHref('/D:/Desktop/ctf/pelican_bicycle.svg'),
+        const FileLink('D:/Desktop/ctf/pelican_bicycle.svg'),
+      );
+      expect(
+        FileLink.parseHref(r'/D:\p\a.dart#L4'),
+        const FileLink(r'D:\p\a.dart', FileLineRange(4)),
+      );
+      expect(
+        FileLink.parseHref('</D:/My Project/a.dart>'),
+        const FileLink('D:/My Project/a.dart'),
+      );
     });
 
     test('spaces, escaped or in angle brackets', () {
@@ -100,6 +115,90 @@ void main() {
       );
     });
 
+    test('paths containing `#` in folder or file names (#1342)', () {
+      expect(
+        FileLink.parseHref('D:/#proj/sample.md'),
+        const FileLink('D:/#proj/sample.md'),
+      );
+      expect(
+        FileLink.parseHref(r'D:\#proj\sample.md'),
+        const FileLink(r'D:\#proj\sample.md'),
+      );
+      expect(
+        FileLink.parseHref('D:/#proj/sample.md#L12-L20'),
+        const FileLink('D:/#proj/sample.md', FileLineRange(12, 20)),
+      );
+      expect(
+        FileLink.parseHref('D:/#proj/sample.md:12'),
+        const FileLink('D:/#proj/sample.md', FileLineRange(12)),
+      );
+      expect(
+        FileLink.parseHref('D:/#proj/sample.md#usage'),
+        const FileLink('D:/#proj/sample.md'),
+      );
+      expect(
+        FileLink.parseHref('D:/#proj/#notes.md'),
+        const FileLink('D:/#proj/#notes.md'),
+      );
+      expect(
+        FileLink.parseHref('D:/#proj/#notes.md#L5'),
+        const FileLink('D:/#proj/#notes.md', FileLineRange(5)),
+      );
+      expect(
+        FileLink.parseHref('D:/#proj/issue#1.md'),
+        const FileLink('D:/#proj/issue#1.md'),
+      );
+      expect(
+        FileLink.parseHref('D:/#proj/issue#1.md#L7'),
+        const FileLink('D:/#proj/issue#1.md', FileLineRange(7)),
+      );
+      expect(
+        FileLink.parseHref('/Users/me/#proj/sample.md'),
+        const FileLink('/Users/me/#proj/sample.md'),
+      );
+      expect(
+        FileLink.parseHref('file:///D:/#proj/sample.md'),
+        const FileLink('D:/#proj/sample.md'),
+      );
+      expect(
+        FileLink.parseHref('file:///D:/%23proj/sample.md'),
+        const FileLink('D:/#proj/sample.md'),
+      );
+      expect(
+        FileLink.parseHref('file:///D:/#proj/sample.md#L12'),
+        const FileLink('D:/#proj/sample.md', FileLineRange(12)),
+      );
+      expect(
+        FileLink.parseHref('file:///D:/%23proj/sample.md#L12'),
+        const FileLink('D:/#proj/sample.md', FileLineRange(12)),
+      );
+      expect(
+        FileLink.parseHref('file://localhost/D:/#proj/sample.md'),
+        const FileLink('D:/#proj/sample.md'),
+      );
+      expect(
+        FileLink.parseHref('local:D:/#proj/sample.md'),
+        const FileLink.on(FileLink.userComputer, 'D:/#proj/sample.md'),
+      );
+      expect(
+        FileLink.parseHref('ssh://win/D:/#proj/sample.md#L4'),
+        const FileLink.on('win', 'D:/#proj/sample.md', FileLineRange(4)),
+      );
+      final (:hrefs, code: _) = _parsed(
+        '[sample.md](D:/#proj/sample.md) '
+        '[line](D:/#proj/sample.md#L10) '
+        '[uri](file:///D:/#proj/sample.md)',
+      );
+      expect(
+        [for (final href in hrefs) FileLink.parseHref(href)],
+        [
+          const FileLink('D:/#proj/sample.md'),
+          const FileLink('D:/#proj/sample.md', FileLineRange(10)),
+          const FileLink('D:/#proj/sample.md'),
+        ],
+      );
+    });
+
     test('not a file: the web, mail, other schemes, an anchor, nothing', () {
       for (final href in [
         'https://example.com/a.dart',
@@ -112,6 +211,46 @@ void main() {
         null,
       ]) {
         expect(FileLink.parseHref(href), isNull, reason: '$href');
+      }
+    });
+
+    test('another machine\'s: the user\'s computer, an SSH host', () {
+      expect(
+        FileLink.parseHref('local:/Users/me/Downloads/a.pdf'),
+        const FileLink.on(FileLink.userComputer, '/Users/me/Downloads/a.pdf'),
+      );
+      expect(
+        FileLink.parseHref('<local:///Users/me/My Files/a.md#L3>'),
+        const FileLink.on(
+          FileLink.userComputer,
+          '/Users/me/My Files/a.md',
+          FileLineRange(3),
+        ),
+      );
+      expect(
+        FileLink.parseHref('local:C:/Users/me/a.txt'),
+        const FileLink.on(FileLink.userComputer, 'C:/Users/me/a.txt'),
+      );
+      expect(
+        FileLink.parseHref('ssh://devbox/var/log/app.log#L120-L130'),
+        const FileLink.on(
+          'devbox',
+          '/var/log/app.log',
+          FileLineRange(120, 130),
+        ),
+      );
+      expect(
+        FileLink.parseHref('ssh://me@10.0.0.2:2222/srv/a.py:7'),
+        const FileLink.on('me@10.0.0.2:2222', '/srv/a.py', FileLineRange(7)),
+      );
+      expect(
+        FileLink.parseHref('ssh://win/C:/app/a.cs'),
+        const FileLink.on('win', 'C:/app/a.cs'),
+      );
+      // Where a relative one is from is not known there; a host alone is
+      // no file.
+      for (final href in ['local:a/b.md', 'ssh://devbox', 'ssh:///a.md']) {
+        expect(FileLink.parseHref(href), isNull, reason: href);
       }
     });
   });
@@ -135,6 +274,18 @@ void main() {
       expect(
         FileLink.parseText(r'C:\repo\main.rs:12:5'),
         const FileLink(r'C:\repo\main.rs', FileLineRange(12, null, 5)),
+      );
+      expect(
+        FileLink.parseText(r'D:\#proj\sample.md'),
+        const FileLink(r'D:\#proj\sample.md'),
+      );
+      expect(
+        FileLink.parseText('D:/#proj/sample.md:12'),
+        const FileLink('D:/#proj/sample.md', FileLineRange(12)),
+      );
+      expect(
+        FileLink.parseText('D:/#proj/sample.md#L10-L12'),
+        const FileLink('D:/#proj/sample.md', FileLineRange(10, 12)),
       );
       expect(FileLink.parseText('.github/workflows/ci.yml'), isNotNull);
     });
@@ -205,6 +356,37 @@ void main() {
             .resolveIn(r'C:\p', paths: windows, home: r'C:\Users\me'),
         r'C:\Users\me\a.dart',
       );
+      // Another user's, not this one's.
+      expect(
+        const FileLink(r'~bob\a.dart')
+            .resolveIn(r'C:\p', paths: windows, home: r'C:\Users\me'),
+        isNull,
+      );
+      // A code citation's `/D:/…`, the drive's.
+      expect(
+        const FileLink('/D:/other/a.dart').resolveIn(r'C:\p', paths: windows),
+        r'D:\other\a.dart',
+      );
+      // Git Bash's `/e/…` (issue #1145), not `\e\…` on the current drive.
+      expect(
+        const FileLink('/e/project/a.sql').resolveIn(r'C:\p', paths: windows),
+        r'E:\project\a.sql',
+      );
+      expect(
+        const FileLink('/cygdrive/e/a.sql').resolveIn(r'C:\p', paths: windows),
+        r'E:\a.sql',
+      );
+      expect(const FileLink('/e').resolveIn(r'C:\p', paths: windows), r'E:\');
+      // A folder's name longer than a letter is not a drive.
+      expect(
+        const FileLink('/etc/a.conf').resolveIn(r'C:\p', paths: windows),
+        r'\etc\a.conf',
+      );
+      // Not on macOS or Linux, where `/e` is a folder.
+      expect(
+        const FileLink('/e/a.sql').resolveIn('/p', paths: p.posix),
+        '/e/a.sql',
+      );
     });
   });
 
@@ -259,20 +441,31 @@ see also `pubspec.yaml` and [the site](https://baocode.dev).
     expect(prompt, contains(ClaudeLaunch.formatting));
     expect(ClaudeLaunch.fileLinks, contains('#L42-L58'));
     expect(ClaudeLaunch.formatting, contains(r'\(...\)'));
+    expect(
+      ClaudeLaunch.appendedSystemPrompt,
+      AgyLaunchOptions.defaultAppendedSystemPrompt,
+    );
     // Its examples parse as it asks them to be written.
     expect(
-      FileLink.parseHref('path/relative/to/working/directory#L42'),
-      const FileLink('path/relative/to/working/directory', FileLineRange(42)),
+      FileLink.parseHref('/absolute/path/to/file#L42'),
+      const FileLink('/absolute/path/to/file', FileLineRange(42)),
+    );
+    expect(
+      FileLink.parseHref('C:/Users/me/app/Program.cs#L12'),
+      const FileLink('C:/Users/me/app/Program.cs', FileLineRange(12)),
     );
     final (:hrefs, code: _) = _parsed(
-      '[notes.md](<docs/release notes.md#L3>) '
-      '[chat_screen.dart:42](lib/chat/chat_screen.dart#L42)',
+      '[notes.md](</Users/me/My Project/docs/notes.md#L3>) '
+      '[chat_screen.dart:42](/Users/me/app/lib/chat/chat_screen.dart#L42)',
     );
     expect(
       [for (final href in hrefs) FileLink.parseHref(href)],
       [
-        const FileLink('docs/release notes.md', FileLineRange(3)),
-        const FileLink('lib/chat/chat_screen.dart', FileLineRange(42)),
+        const FileLink('/Users/me/My Project/docs/notes.md', FileLineRange(3)),
+        const FileLink(
+          '/Users/me/app/lib/chat/chat_screen.dart',
+          FileLineRange(42),
+        ),
       ],
     );
   });

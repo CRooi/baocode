@@ -13,8 +13,9 @@ import '../../ide/git/git_model.dart';
 import '../../ide/git/commit_message.dart';
 import '../../ide/git/git_repository.dart';
 import '../../ide/git/ide_git_log_view.dart'
-    show IdeGitLogView, IdeGitWorktreeChoice, ideLocalDiffFile;
+    show IdeGitLogView, IdeGitWorktreeChoice;
 import '../../ide/git/ide_git_commit_panel.dart';
+import '../../ide/git/repository_scan.dart' show ideActiveRepositories;
 import '../../ide/git/scm_host.dart';
 import '../../ide/ide_button.dart';
 import '../../ide/ide_dialog.dart';
@@ -24,6 +25,7 @@ import '../../ide/ide_code_editor.dart' show IdeTextFormatter;
 import '../../ide/ide_hover.dart';
 import '../../ide/file_views.dart';
 import '../../ide/search/ide_search_view.dart';
+import '../../ide/services/git_changes.dart';
 import '../../ide/search/text_search.dart' show IdeTextSearch, ideSearchText;
 import '../../ide/ide_list.dart';
 import '../../ide/ide_menu.dart';
@@ -32,6 +34,7 @@ import '../../ide/ide_modern_ui.dart';
 import '../../ide/ide_panes.dart';
 import '../../ide/ide_tab_bar.dart'
     show IdeEditorTab, IdeTabStrip, ideTabDescriptions;
+import '../../ide/ide_view_state.dart' show IdeViewState;
 import '../../ide/save_copy.dart';
 import '../../ide/tab_reorder.dart';
 import '../../ide/tab_strip_scroll.dart';
@@ -150,35 +153,95 @@ class _AgentSidePanelAreaState extends State<AgentSidePanelArea> {
   bool _dragging = false;
   ({double x, double width})? _dragStart;
 
-  /// Whether it is over the conversations: once the room was short for
-  /// longer than [overlayDelay]. Short a while only (the window's sidebar
-  /// giving way to it, which takes its animation; a window opening), it
-  /// stays beside them, narrower, not covering the window for a moment.
+  /// Whether it is over the conversations: asked for while the room is
+  /// short for it beside them, once short for longer than [overlayDelay].
+  /// Short a while only (the window's sidebar giving way to it, which takes
+  /// its animation; a window opening), it stays beside them, narrower, not
+  /// covering the window for a moment.
   bool _overlay = false;
 
-  /// Runs while the room is short: over them once it ends.
+  /// Whether it gave way to the conversations: shown beside them, the room
+  /// went short (the window or the pane made narrower, a window opening
+  /// narrow), and it was not asked for since. Out of their way, as hidden,
+  /// until the room is back (beside them again) or it is asked for (over
+  /// them). See [AgentSidePanel.gaveWay].
+  bool _gaveWay = false;
+
+  /// Whether it was asked for since the room went short: over the
+  /// conversations then, not out of their way.
+  bool _askedShort = false;
+
+  /// [AgentSidePanel.asks] (its pane's) as last seen.
+  late int _asksSeen = _asks;
+
+  int get _asks => switch (widget.conversation) {
+    final conversation? => _panel.asksIn(conversation),
+    null => _panel.asks,
+  };
+
+  /// Runs while the room is short: settled once it ends.
   Timer? _short;
 
   /// Runs a while from when it was built: a window opening gets its size
   /// meanwhile.
   Timer? _young;
 
+  /// [short]: whether it is wanted, and the room short for it beside the
+  /// conversations.
   void _roomShort(bool short) {
+    final asks = _asks;
+    final asked = asks != _asksSeen;
+    _asksSeen = asks;
     if (!short) {
       _short?.cancel();
       _short = null;
       _overlay = false;
+      _askedShort = false;
+      _setGaveWay(false);
       return;
     }
-    if (_overlay || _short != null) return;
-    // Short for good: over them at once, not beside them for a moment.
-    if (!widget.roomComing && _young == null) {
-      _overlay = true;
+    if (asked) _askedShort = true;
+    if (_overlay) return;
+    if (_gaveWay) {
+      // Asked for again: over them, as asked.
+      if (_askedShort) {
+        _setGaveWay(false);
+        _overlay = true;
+      }
       return;
     }
+    if (_short != null) return;
+    // Short for good: settled at once, not beside them for a moment.
+    if (!widget.roomComing && _young == null) return _settle();
     _short = Timer(AgentSidePanelArea.overlayDelay, () {
       _short = null;
-      if (mounted) setState(() => _overlay = true);
+      if (mounted) setState(_settle);
+    });
+  }
+
+  /// The room short for good: over the conversations where it was asked
+  /// for meanwhile, else out of their way.
+  void _settle() {
+    if (_askedShort) {
+      _overlay = true;
+    } else {
+      _setGaveWay(true);
+    }
+  }
+
+  void _setGaveWay(bool gaveWay) {
+    if (gaveWay == _gaveWay) return;
+    _gaveWay = gaveWay;
+    _tellGaveWay();
+  }
+
+  /// [_gaveWay] to the panel, for its toggles: after the frame, as it is
+  /// laid out.
+  void _tellGaveWay() {
+    final panel = _panel;
+    final conversation = widget.conversation;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      panel.setGaveWay(conversation, mounted && _gaveWay);
     });
   }
 
@@ -190,10 +253,15 @@ class _AgentSidePanelAreaState extends State<AgentSidePanelArea> {
 
   @override
   void dispose() {
+    if (_gaveWay) _tellGaveWay();
     _short?.cancel();
     _young?.cancel();
+    _rail.dispose();
     super.dispose();
   }
+
+  /// The rail, for what is under it (see [ChatColumnInset.rail]).
+  final ChatRail _rail = ChatRail();
 
   AgentSidePanel get _panel => widget.panel;
 
@@ -232,13 +300,14 @@ class _AgentSidePanelAreaState extends State<AgentSidePanelArea> {
     builder: (context, _) => LayoutBuilder(
       builder: (context, constraints) {
         final room = constraints.maxWidth;
-        final shown = _shownHere && !widget.hidden;
-        // Over the conversations only where it cannot be beside them at
-        // its least; else beside them, narrower than it would be where
-        // they need the room.
+        final wanted = _shownHere && !widget.hidden;
+        // Where it cannot be beside the conversations at its least, out of
+        // their way, or over them as asked for; else beside them, narrower
+        // than it would be where they need the room.
         _roomShort(
-          shown && room - AgentSidePanel.minWidth < AgentSidePanelArea.minChat,
+          wanted && room - AgentSidePanel.minWidth < AgentSidePanelArea.minChat,
         );
+        final shown = wanted && !_gaveWay;
         final overlay = _overlay;
         final atLeft = _panel.atLeft;
         final beside = shown && !overlay;
@@ -262,6 +331,7 @@ class _AgentSidePanelAreaState extends State<AgentSidePanelArea> {
               child: ChatColumnInset(
                 right: rail && !atLeft ? AgentSidePanelArea.railInset : 0,
                 left: rail && atLeft ? AgentSidePanelArea.railInset : 0,
+                rail: rail ? _rail : null,
                 child: widget.child,
               ),
             ),
@@ -271,7 +341,7 @@ class _AgentSidePanelAreaState extends State<AgentSidePanelArea> {
                 left: atLeft ? AgentSidePanelArea.railRight : null,
                 right: atLeft ? null : AgentSidePanelArea.railRight,
                 top: widget.railTop,
-                child: widget.rail!,
+                child: ChatRailReport(rail: _rail, child: widget.rail!),
               ),
             if (shown) ...[
               if (overlay)
@@ -507,16 +577,22 @@ class AgentSidePanelView extends StatelessWidget {
   /// on under theirs.
   static Color get _titleBorder => IdeTabStrip.border ?? AppColors.partBorder;
 
-  /// The repository whose changes show: the one picked of [repositories]
-  /// (their first until one is), else [git].
+  /// [repositories] with non-repository folders left out once any other is a
+  /// repository (or still loading).
+  List<(String root, IdeGitRepository git)> get _activeRepositories =>
+      ideActiveRepositories(repositories);
+
+  /// The repository whose changes show: the one picked of
+  /// [_activeRepositories] (their first until one is), else [git].
   IdeGitRepository? get _git {
     if (!_isWorkspace && repositories.isEmpty) return git;
+    final active = _activeRepositories;
     final picked = switch (session.root) {
       final root? => panel.repositoryOf(root),
       null => null,
     };
-    return repositories.where((r) => r.$1 == picked).firstOrNull?.$2 ??
-        repositories.firstOrNull?.$2;
+    return active.where((r) => r.$1 == picked).firstOrNull?.$2 ??
+        active.firstOrNull?.$2;
   }
 
   /// Every repository the changes page counts.
@@ -666,6 +742,7 @@ class AgentSidePanelView extends StatelessWidget {
                 watch: watchDirectory,
               ),
               root: explorer.root,
+              roots: roots,
               titleBorder: _titleBorder,
               background: AppColors.code,
               titleActions: [
@@ -747,6 +824,9 @@ class AgentSidePanelView extends StatelessWidget {
                               panel.open(session, FileOpenRequest(path)),
                           // A paste, rename or delete that failed.
                           onError: (error) => _showFileError(context, error),
+                          onOpenInTerminal: terminals == null
+                              ? null
+                              : _openInTerminal,
                         ),
                 ),
               ],
@@ -807,7 +887,7 @@ class AgentSidePanelView extends StatelessWidget {
       child: IdeGitLogView(
         key: ValueKey(('git-log', session.root)),
         host: host,
-        session: panel.scmOf(git),
+        session: panel.scmOf(session, git),
         notifications: notifications,
         background: AppColors.code,
         border: AppColors.partBorder,
@@ -827,8 +907,8 @@ class AgentSidePanelView extends StatelessWidget {
         changes: IdeGitCommitPanel(
           key: ValueKey(('scm', session.root)),
           host: host,
-          session: panel.scmOf(git),
-          sessionOf: panel.scmOf,
+          session: panel.scmOf(session, git),
+          sessionOf: (git) => panel.scmOf(session, git),
           notifications: notifications,
           onOpen: (path, {focusEditor = false}) async =>
               panel.open(session, FileOpenRequest(path)),
@@ -856,7 +936,7 @@ class AgentSidePanelView extends StatelessWidget {
               },
           onShowDiff: (files, index) {
             panel.showLog(session);
-            panel.scmOf(git).log.showDiff(files, index);
+            panel.scmOf(session, git).log.showDiff(files, index);
           },
           onRevealInExplorer: _revealInFiles,
           revealInExplorerLabel: context.l10n.sidePanelRevealInFiles,
@@ -888,29 +968,21 @@ class AgentSidePanelView extends StatelessWidget {
     // In front of a change opened from the conversation.
     panel.showLog(session);
     panel
-        .scmOf(git)
+        .scmOf(session, git)
         .log
         .showDiff(
-          [
-            for (final change in resources)
-              ideLocalDiffFile(
-                git,
-                state,
-                change,
-                files.read,
-                l10n,
-                onOpenInEditor: () =>
-                    panel.open(session, FileOpenRequest(change.path)),
-                write: (path, text, {expectedText}) async {
-                  try {
-                    await files.write(path, text, expectedText: expectedText);
-                  } on Object catch (error) {
-                    notifications.notify(IdeSeverity.error, '$error');
-                    rethrow;
-                  }
-                },
-              ),
-          ],
+          // As the IDE's: the same diffs, written back the same way.
+          GitChangesService(
+            files: files,
+            notifications: notifications,
+          ).localDiffs(
+            git,
+            state,
+            resources,
+            l10n,
+            onOpenInEditor: (change) =>
+                panel.open(session, FileOpenRequest(change.path)),
+          ),
           resources.indexWhere((change) => change.path == resource.path),
           focus: false,
         );
@@ -955,6 +1027,7 @@ class AgentSidePanelView extends StatelessWidget {
         files,
         path,
         text: edit != null && edit.dirty ? edit.controller.document.text : null,
+        context: context,
       ).then<void>(
         (_) {},
         onError: (Object error) {
@@ -1003,14 +1076,26 @@ class AgentSidePanelView extends StatelessWidget {
       shown: tabs.terminal,
       onShow: (id) => panel.openTerminal(session, id),
       // Shown here, the panel's own left as it was.
-      onNew: () => terminals?.create(activate: false),
-      onNewWithProfile: (profile) =>
-          terminals?.create(profile: profile, activate: false),
+      onNew: ({cwd}) => terminals?.create(cwd: cwd, activate: false),
+      onNewWithProfile: (profile, {cwd}) =>
+          terminals?.create(profile: profile, cwd: cwd, activate: false),
+      folders: roots,
       tasks: SessionTerminalTasks(session),
       files: files,
       skipShell: terminalSkipShell,
       onOpenLink: onOpenTerminalLink,
     );
+  }
+
+  /// Open in Terminal, from the files' menu: a terminal started in
+  /// [folder], on the terminal page beside it, focused (as the IDE's
+  /// explorer opens one in its panel).
+  void _openInTerminal(String folder) {
+    final shell = terminals?.create(cwd: folder, activate: false);
+    if (shell == null) return;
+    (terminalHosts ?? _pageHosts).claim(shell, session);
+    panel.openTerminal(session, shell);
+    WidgetsBinding.instance.addPostFrameCallback((_) => shell.focus());
   }
 
   /// The plan the agent wrote, on its own: no list, its tab over it.
@@ -1294,6 +1379,14 @@ class AgentSidePanelView extends StatelessWidget {
     onEdit: (edit) => panel.keepEdit(tab, edit),
     diffScroll: tab.diffScroll,
     onDiffScrolled: (offset) => tab.diffScroll = offset,
+    // Where the file's tab was left before.
+    viewState: tab.diff ? IdeViewState.empty : panel.viewStateOf(tab.path),
+    onPreviewLeft: tab.diff
+        ? null
+        : (line) => panel.keepViewState(
+            tab.path,
+            (kept) => kept.copyWith(previewLine: line),
+          ),
     agentEdit: tab.diff || tab.request.local || tab.request.readOnly
         ? null
         : IdeAgentEdit.inSession(session, tab.path),
@@ -1306,6 +1399,7 @@ class AgentSidePanelView extends StatelessWidget {
     formatter: tab.request.local ? null : formatter,
     // Shown as a file, on this machine (see FileOpenScope.showLocal).
     files: tab.request.local ? _localFiles : files,
+    watchDirectory: tab.request.local ? null : watchDirectory,
     root: tab.request.local ? null : _rootOf(tab.path),
     readBytes: tab.request.local ? readFileBytes : readBytes,
     paths: tab.request.local ? null : paths,
@@ -2189,7 +2283,7 @@ class _SidePanelScmHost implements IdeScmHost {
 
   @override
   List<(String root, IdeGitRepository git)> get repositories =>
-      view.repositories;
+      view._activeRepositories;
 
   @override
   IdeGitRepository? get git => view._git;
@@ -2198,7 +2292,7 @@ class _SidePanelScmHost implements IdeScmHost {
   void selectRepository(IdeGitRepository git) {
     final root = view.session.root;
     if (root == null) return;
-    for (final (folder, of) in view.repositories) {
+    for (final (folder, of) in view._activeRepositories) {
       if (identical(of, git)) {
         view.panel.selectRepository(root, folder);
         return;

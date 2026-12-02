@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../ide/ide_button.dart';
 import '../../ide/ide_dialog.dart';
 import '../../ide/ide_menu.dart';
+import '../../ide/ide_spinning.dart';
 import '../../l10n/l10n.dart';
 import '../../models/model_icons.dart';
 import '../../settings/pages/settings_dropdown.dart';
@@ -114,13 +115,18 @@ class _UsageSettingsPageState extends State<UsageSettingsPage> {
   UsageSummary? _summary;
   bool _loading = true;
   int _loadedVersion = -1;
+  int _settingsVersion = 0;
   UsageSpace? _space;
   Timer? _reload;
+
+  /// Since when the calls shown are out of date, a reload put off.
+  DateTime? _staleSince;
 
   @override
   void initState() {
     super.initState();
     _ledger.addListener(_changed);
+    _settingsVersion = _ledger.settingsVersion;
     UsagePrices.current.addListener(_repriced);
     unawaited(_load());
   }
@@ -131,6 +137,7 @@ class _UsageSettingsPageState extends State<UsageSettingsPage> {
     if (old.ledger != widget.ledger) {
       (old.ledger ?? UsageLedger.current).removeListener(_changed);
       _ledger.addListener(_changed);
+      _settingsVersion = _ledger.settingsVersion;
       unawaited(_load());
     }
   }
@@ -146,15 +153,29 @@ class _UsageSettingsPageState extends State<UsageSettingsPage> {
   /// The costs, at the prices as they are now.
   void _repriced() => setState(_summarize);
 
+  /// The ledger told of something: only what it concerns is done. A call
+  /// begun or over is nothing to it; summing a week's calls up each time
+  /// one did, with subagents at work, froze the page.
   void _changed() {
-    if (_ledger.version == _loadedVersion) {
-      // Its choices: those beside the conversation shown or not.
-      setState(_summarize);
+    final ledger = _ledger;
+    final settings = ledger.settingsVersion != _settingsVersion;
+    _settingsVersion = ledger.settingsVersion;
+    if (ledger.version != _loadedVersion) {
+      // Calls come in bursts: read once they settle; but not put off for
+      // ever while they keep coming.
+      final now = DateTime.now();
+      final since = _staleSince ??= now;
+      _reload?.cancel();
+      if (now.difference(since) >= const Duration(seconds: 3)) {
+        _reload = null;
+        unawaited(_load());
+      } else {
+        _reload = Timer(const Duration(milliseconds: 800), () => _load());
+      }
       return;
     }
-    // Calls come in bursts: read once they settle.
-    _reload?.cancel();
-    _reload = Timer(const Duration(milliseconds: 800), () => _load());
+    // Its choices: those beside the conversation shown or not.
+    if (settings) setState(_summarize);
   }
 
   ({DateTime? from, DateTime? until}) get _time {
@@ -166,6 +187,7 @@ class _UsageSettingsPageState extends State<UsageSettingsPage> {
 
   Future<void> _load() async {
     final version = _ledger.version;
+    _staleSince = null;
     final time = _time;
     final calls = await _ledger.range(from: time.from, until: time.until);
     final space = await _ledger.space();
@@ -596,7 +618,25 @@ class _UsageSettingsPageState extends State<UsageSettingsPage> {
                   ),
           ),
         ] else
-          const SizedBox(height: 120),
+          UsageCard(
+            child: SizedBox(
+              height: 120,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  IdeSpinning(
+                    Icon(
+                      Codicons.loading,
+                      size: 14,
+                      color: UsageText.muted.color,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(l10n.ustatLoading, style: UsageText.muted),
+                ],
+              ),
+            ),
+          ),
         SettingsGroup(
           title: l10n.ustatDataTitle,
           description: l10n.ustatDataDescription,
@@ -656,8 +696,12 @@ class _UsageSettingsPageState extends State<UsageSettingsPage> {
               ),
             ),
             SettingsRow(
-              label: l10n.ustatSpace(UsageFormat.bytes(space?.bytes ?? 0)),
-              description: space == null || space.days == 0
+              label: l10n.ustatSpace(
+                space == null ? '…' : UsageFormat.bytes(space.bytes),
+              ),
+              description: space == null
+                  ? l10n.ustatLoading
+                  : space.days == 0
                   ? l10n.ustatSpaceEmpty
                   : [
                       l10n.ustatSpaceDetail(space.days, space.oldest ?? ''),

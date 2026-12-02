@@ -142,6 +142,45 @@ void main() {
     expect(read2.quota, {'five_hour': 0.25, 'seven_day': 0.4});
   });
 
+  test('the final streamed usage replaces placeholder input tokens', () {
+    void stream(String id, int input, int read) {
+      meter
+        ..receive(
+          event({
+            'type': 'message_start',
+            'message': {
+              'id': id,
+              'model': 'claude-opus-5-5',
+              'usage': {'input_tokens': 44200, 'output_tokens': 0},
+            },
+          }),
+        )
+        ..receive(
+          event({
+            'type': 'message_delta',
+            'usage': {
+              'input_tokens': input,
+              'cache_read_input_tokens': read,
+              'cache_creation_input_tokens': 0,
+              'output_tokens': 379,
+            },
+          }),
+        )
+        ..receive(event({'type': 'message_stop'}));
+    }
+
+    stream('msg_1', 2837, 74752);
+    // An upstream whose message_delta gives 0 as a placeholder.
+    stream('msg_zero', 0, 0);
+
+    expect(kept, hasLength(2));
+    final call = kept.first;
+    expect((call.input, call.cacheRead, call.output), (2837, 74752, 379));
+    expect(call.cacheRead / call.prompt, closeTo(74752 / (2837 + 74752), 1e-9));
+    final zero = kept.last;
+    expect((zero.input, zero.cacheRead), (44200, 0));
+  });
+
   test("a subagent's calls, seen whole, counted as its kind's and task's, "
       'not timed; kept at the turn\'s end, the output its messages did not '
       'tell spread over them', () {
@@ -510,5 +549,43 @@ void main() {
     expect(context.detail!.results, {'Bash': 1800});
     // A subagent's context is its own, not counted.
     expect(kept.last.context, isNull);
+  });
+
+  test('a stream cut off does not take the next one\'s usage: the context '
+      'goes on with each request (#971)', () {
+    Map<String, Object?> start(String id) => event({
+      'type': 'message_start',
+      'message': {
+        'id': id,
+        'model': 'gpt-6.1-sol',
+        // The proxy's: told only at the end.
+        'usage': {'input_tokens': 0, 'output_tokens': 0},
+      },
+    });
+    Map<String, Object?> end(int input) => event({
+      'type': 'message_delta',
+      'delta': {'stop_reason': 'tool_use'},
+      'usage': {'input_tokens': input, 'output_tokens': 100},
+    });
+
+    meter
+      ..receive(start('msg_1'))
+      ..receive(end(140000))
+      ..receive(event({'type': 'message_stop'}));
+    expect(meter.mainContextTokens, 140100);
+
+    // Cut off: no end, then asked again.
+    meter
+      ..receive(start('msg_2'))
+      ..receive(start('msg_3'))
+      ..receive(end(150000))
+      ..receive(event({'type': 'message_stop'}));
+    expect(meter.mainContextTokens, 150100);
+
+    meter
+      ..receive(start('msg_4'))
+      ..receive(end(239000))
+      ..receive(event({'type': 'message_stop'}));
+    expect(meter.mainContextTokens, 239100);
   });
 }

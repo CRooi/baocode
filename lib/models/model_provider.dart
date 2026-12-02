@@ -5,6 +5,7 @@
 library;
 
 import '../icons/project_icon.dart';
+import 'magpie.dart';
 
 /// How an upstream is spoken to.
 enum ProviderProtocol {
@@ -17,9 +18,23 @@ enum ProviderProtocol {
   /// OpenAI's Responses API: through the local proxy, translated.
   openaiResponses('openai-responses'),
 
+  /// Google's Gemini API (`generateContent`), or a compatible upstream:
+  /// through the local proxy, translated.
+  gemini('gemini'),
+
   /// ChatGPT's Codex backend, signed in with ChatGPT accounts (OAuth), not
   /// a key: through the local proxy, as Responses.
-  codex('codex');
+  codex('codex'),
+
+  /// Google's Antigravity, signed in with Google accounts (OAuth), not a
+  /// key: through the local proxy, as Gemini's Code Assist; on BaoCode's
+  /// own core only.
+  antigravity('antigravity'),
+
+  /// Google's Antigravity CLI (`agy`), which BaoCode installs and drives
+  /// over the Agent Client Protocol: its own agent runs the conversation's
+  /// turns on its models, signed in as agy is (see AgyTransport).
+  agy('antigravity-cli');
 
   const ProviderProtocol(this.id);
 
@@ -27,16 +42,21 @@ enum ProviderProtocol {
   final String id;
 
   /// Spoken to through the proxy ([ModelProxy]).
-  bool get proxied => this != anthropic;
+  bool get proxied => this != anthropic && this != agy;
 
   /// Signed in to with accounts ([ModelProvider.accounts]), not a key and
   /// a base URL.
-  bool get usesAccounts => this == codex;
+  bool get usesAccounts => this == codex || this == antigravity;
+
+  /// Whether an upstream may be switched to it: Antigravity no longer, as
+  /// Google's terms forbid it outside its own tools; those that speak it
+  /// already keep it. Its CLI ([agy]), Google's own tool, may be.
+  bool get selectable => this != antigravity;
 
   /// Those a model may be spoken to at instead of its upstream's
   /// ([ProviderModel.protocol]): at the same base URL and key, so not
   /// Codex's, signed in to.
-  static const forModels = [anthropic, openaiChat, openaiResponses];
+  static const forModels = [anthropic, openaiChat, openaiResponses, gemini];
 
   static ProviderProtocol parse(Object? id) =>
       values.where((value) => value.id == id).firstOrNull ?? anthropic;
@@ -252,10 +272,16 @@ class ProviderModel {
   }
 
   /// The contexts offered in the picker, smallest first: [initialContext]
-  /// among them.
+  /// among them, in place of one shown as the same (a 1,048,576 window
+  /// and the 1M offered would both be `1M`).
   List<int> get contextOptions {
-    final offered = {...(contexts ?? defaultContexts), initialContext}.toList()
-      ..sort();
+    final initial = initialContext;
+    final shown = formatTokens(initial);
+    final offered = {
+      for (final tokens in contexts ?? defaultContexts)
+        if (formatTokens(tokens) != shown) tokens,
+      initial,
+    }.toList()..sort();
     return offered;
   }
 
@@ -499,7 +525,8 @@ class ProviderRoles {
   int get hashCode => Object.hashAll(_keys.map((key) => this[key]));
 }
 
-/// An account an upstream is signed in to with ([ProviderProtocol.codex]):
+/// An account an upstream is signed in to with ([ProviderProtocol.codex],
+/// [ProviderProtocol.antigravity]):
 /// what is shown of it, kept in settings.json; its refresh token in the
 /// keychain, under [ModelProvider.accountRefFor].
 class ProviderAccount {
@@ -518,7 +545,8 @@ class ProviderAccount {
   /// The plan it had as it signed in (`plus`, `pro`, `team`…).
   final String? plan;
 
-  /// The ChatGPT workspace its requests are made in.
+  /// The ChatGPT workspace its requests are made in; Antigravity's, the
+  /// Google Cloud project.
   final String? accountId;
 
   /// Taken in turn with the others; off, left out.
@@ -613,6 +641,7 @@ class ModelProvider {
     this.auth = ProviderAuth.auto,
     this.enabled = true,
     this.models = const [],
+    this.modelsOrdered = false,
     this.roles = const ProviderRoles(),
     this.disableNonessentialTraffic = false,
     this.preserveThinking = false,
@@ -624,8 +653,8 @@ class ModelProvider {
     this.balance = AccountBalance.roundRobin,
     this.autoResetCredits = false,
     this.resetCreditsFiveHours = false,
-    this.clientVersion,
     this.icon,
+    this.follows,
   });
 
   /// Its own, made once; models are picked as `@<id>/<model>`.
@@ -652,6 +681,10 @@ class ModelProvider {
   /// Offered in the picker.
   final bool enabled;
   final List<ProviderModel> models;
+
+  /// Whether the user has put [models] in an order of their own (dragged
+  /// in Settings → Models): listed so, not by name ([sortedModels]).
+  final bool modelsOrdered;
   final ProviderRoles roles;
 
   /// `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`: no telemetry, update
@@ -695,18 +728,17 @@ class ModelProvider {
   final bool autoResetCredits;
   final bool resetCreditsFiveHours;
 
-  /// Codex: the Codex CLI's version it speaks as (`0.159.0`), for models
-  /// the backend offers only to a newer one; the app's when null.
-  final String? clientVersion;
-
   /// What the picker heads its models with, picked in the icon picker
   /// (the site's icon among its choices); its maker's logo, as its base URL
   /// says, when null ([ModelBrand.ofProvider]).
   final ProjectIcon? icon;
 
-  /// Whether [text] can be a [clientVersion]: digits, letters, `.+-`.
-  static bool isClientVersion(String text) =>
-      RegExp(r'^[0-9A-Za-z][0-9A-Za-z.+-]*$').hasMatch(text);
+  /// The app it follows, whose models and address it takes as that app
+  /// has them (`magpie`, its local gateway); null for one set up here.
+  final String? follows;
+
+  /// Whether it follows magpie's gateway (lib/models/magpie.dart).
+  bool get followsMagpie => follows == 'magpie';
 
   /// Where its key is kept in the keychain.
   String get keyRef => keyRefFor(id);
@@ -718,9 +750,11 @@ class ModelProvider {
       'provider.$id.$accountId';
 
   /// The host its base URL names (else its endpoint's, or its models'),
-  /// for the list; ChatGPT's for Codex.
+  /// for the list; ChatGPT's for Codex, Antigravity's for it.
   String get host => protocol == ProviderProtocol.codex
       ? 'chatgpt.com'
+      : protocol == ProviderProtocol.antigravity
+      ? 'antigravity.google'
       : [baseUrl, ?endpointUrl, ?modelsUrl]
                 .map((url) => Uri.tryParse(url.trim())?.host ?? '')
                 .where((host) => host.isNotEmpty)
@@ -728,18 +762,23 @@ class ModelProvider {
             '';
 
   /// Whether it has what it is reached with: a base URL, or an account.
-  bool get connected =>
-      protocol.usesAccounts ? accounts.isNotEmpty : host.isNotEmpty;
+  bool get connected => protocol.usesAccounts
+      ? accounts.isNotEmpty
+      // Antigravity's CLI: reached on this machine, signed in there.
+      : protocol == ProviderProtocol.agy || host.isNotEmpty;
 
   ProviderAccount? account(String id) =>
       accounts.where((account) => account.id == id).firstOrNull;
 
-  /// [models] by name ([compareModelNames]): as they are listed.
+  /// [models] as they are listed: in the user's order ([modelsOrdered]),
+  /// else by name ([compareModelNames]).
   List<ProviderModel> get sortedModels => _sorted[this] ??= List.unmodifiable(
-    [...models]..sort((a, b) {
-      final byName = compareModelNames(a.displayName, b.displayName);
-      return byName != 0 ? byName : a.id.compareTo(b.id);
-    }),
+    modelsOrdered
+        ? models
+        : ([...models]..sort((a, b) {
+            final byName = compareModelNames(a.displayName, b.displayName);
+            return byName != 0 ? byName : a.id.compareTo(b.id);
+          })),
   );
 
   /// The conversation models offered in the picker.
@@ -755,14 +794,74 @@ class ModelProvider {
       if (model.enabled && model.kind.generatesImages) model,
   ];
 
+  /// [model]'s name in a list of this upstream's: its [ProviderModel.
+  /// displayName], unless another of [enabledModels] goes by the same,
+  /// then with what tells their ids apart: `GPT-6.1 Terra (congee)` and
+  /// `GPT-6.1 Terra (github-copilot)` for `congee/gpt-6.1-terra` and
+  /// `github-copilot/gpt-6.1-terra`.
+  String labelOf(ProviderModel model) =>
+      (_labels[this] ??= _distinctLabels(enabledModels))[model.id] ??
+      model.displayName;
+
+  static Map<String, String> _distinctLabels(List<ProviderModel> models) {
+    final byName = <String, List<ProviderModel>>{};
+    for (final model in models) {
+      (byName[model.displayName] ??= []).add(model);
+    }
+    return {
+      for (final MapEntry(key: name, value: same) in byName.entries)
+        if (same.length > 1)
+          for (final (model, tag) in _tags(same)) model.id: '$name ($tag)',
+    };
+  }
+
+  /// What tells [same]'s ids apart: each id less the `/` parts all end
+  /// with (a router's `vendor/model`s), else the whole id.
+  static Iterable<(ProviderModel, String)> _tags(
+    List<ProviderModel> same,
+  ) sync* {
+    final parts = [for (final model in same) model.id.split('/')];
+    var shared = 0;
+    while (parts.every((p) => p.length > shared + 1) &&
+        parts.every(
+          (p) =>
+              p[p.length - 1 - shared] ==
+              parts.first[parts.first.length - 1 - shared],
+        )) {
+      shared++;
+    }
+    for (final (i, model) in same.indexed) {
+      final p = parts[i];
+      yield (
+        model,
+        shared == 0 ? model.id : p.sublist(0, p.length - shared).join('/'),
+      );
+    }
+  }
+
   // Each upstream's, worked out once: it does not change (another is made
   // for a change), and the model picker's choices read them for every
   // event of a conversation streaming.
   static final _sorted = Expando<List<ProviderModel>>();
   static final _enabled = Expando<List<ProviderModel>>();
+  static final _labels = Expando<Map<String, String>>();
+  static final _byId = Expando<Map<String, ProviderModel>>();
+  static final _byAlias = Expando<Map<String, ProviderModel>>();
 
+  /// Its model [id]; for magpie's, also one kept by its real id that a
+  /// session or setting still names by its old alias ([Magpie.alias]).
+  /// Looked up for every event of a conversation, of every one replayed:
+  /// the aliases, hashed one by one, are worked out once.
   ProviderModel? model(String id) =>
-      models.where((model) => model.id == id).firstOrNull;
+      (_byId[this] ??= {
+        for (final model in models.reversed) model.id: model,
+      })[id] ??
+      (followsMagpie && Magpie.isAlias(id)
+          ? (_byAlias[this] ??= {
+              for (final model in models.reversed)
+                Magpie.alias(model.id): model,
+            })[id]
+          : null);
 
   /// How [model] is spoken to: at its own endpoint, if it has one, else
   /// as the upstream is. A ChatGPT (Codex) upstream's all go as it does.
@@ -829,6 +928,7 @@ class ModelProvider {
     ProviderAuth? auth,
     bool? enabled,
     List<ProviderModel>? models,
+    bool? modelsOrdered,
     ProviderRoles? roles,
     bool? disableNonessentialTraffic,
     bool? preserveThinking,
@@ -840,7 +940,6 @@ class ModelProvider {
     AccountBalance? balance,
     bool? autoResetCredits,
     bool? resetCreditsFiveHours,
-    String? Function()? clientVersion,
     ProjectIcon? Function()? icon,
   }) => ModelProvider(
     id: id,
@@ -852,6 +951,7 @@ class ModelProvider {
     auth: auth ?? this.auth,
     enabled: enabled ?? this.enabled,
     models: models ?? this.models,
+    modelsOrdered: modelsOrdered ?? this.modelsOrdered,
     roles: roles ?? this.roles,
     disableNonessentialTraffic:
         disableNonessentialTraffic ?? this.disableNonessentialTraffic,
@@ -864,8 +964,8 @@ class ModelProvider {
     balance: balance ?? this.balance,
     autoResetCredits: autoResetCredits ?? this.autoResetCredits,
     resetCreditsFiveHours: resetCreditsFiveHours ?? this.resetCreditsFiveHours,
-    clientVersion: clientVersion == null ? this.clientVersion : clientVersion(),
     icon: icon == null ? this.icon : icon(),
+    follows: follows,
   );
 
   /// With [account] in place of the one of its id, or added.
@@ -898,6 +998,7 @@ class ModelProvider {
     if (auth != ProviderAuth.auto) 'auth': auth.id,
     if (!enabled) 'enabled': false,
     'models': [for (final model in models) model.toJson()],
+    if (modelsOrdered) 'modelsOrdered': true,
     if (roles.toJson() case final roles when roles.isNotEmpty) 'roles': roles,
     if (disableNonessentialTraffic) 'disableNonessentialTraffic': true,
     if (preserveThinking) 'preserveThinking': true,
@@ -910,8 +1011,8 @@ class ModelProvider {
     if (balance != AccountBalance.roundRobin) 'balance': balance.id,
     if (autoResetCredits) 'autoResetCredits': true,
     if (resetCreditsFiveHours) 'resetCreditsFiveHours': true,
-    'clientVersion': ?clientVersion,
     'icon': ?icon?.toJson(),
+    'follows': ?follows,
   };
 
   static ModelProvider? fromJson(Object? json) {
@@ -934,6 +1035,7 @@ class ModelProvider {
         for (final model in json['models'] as List? ?? const [])
           ?ProviderModel.fromJson(model),
       ],
+      modelsOrdered: json['modelsOrdered'] == true,
       roles: ProviderRoles.fromJson(json['roles']),
       disableNonessentialTraffic: json['disableNonessentialTraffic'] == true,
       preserveThinking: json['preserveThinking'] == true,
@@ -956,12 +1058,11 @@ class ModelProvider {
       balance: AccountBalance.parse(json['balance']),
       autoResetCredits: json['autoResetCredits'] == true,
       resetCreditsFiveHours: json['resetCreditsFiveHours'] == true,
-      clientVersion: switch (json['clientVersion']) {
-        final String version when isClientVersion(version.trim()) =>
-          version.trim(),
+      icon: ProjectIcon.fromJson(json['icon']),
+      follows: switch (json['follows']) {
+        final String app when app.isNotEmpty => app,
         _ => null,
       },
-      icon: ProjectIcon.fromJson(json['icon']),
     );
   }
 
@@ -979,12 +1080,13 @@ class ModelProvider {
     ?endpointUrl,
     auth.id,
     roles.toJson().toString(),
-    [
+    // Not their order: a model dragged elsewhere starts nothing anew.
+    ([
       for (final model in models) ...[
         if (model.protocol case final protocol?) '${model.id}=${protocol.id}',
         if (model.endpointUrl case final url?) '${model.id}@$url',
       ],
-    ].join(','),
+    ]..sort()).join(','),
     disableNonessentialTraffic,
     preserveThinking,
     networkProxy,
@@ -1024,6 +1126,7 @@ bool isHeaderName(String name) =>
 const reservedHeaderNames = {
   'authorization',
   'x-api-key',
+  'x-goog-api-key',
   'proxy-authorization',
   'cookie',
   'set-cookie',

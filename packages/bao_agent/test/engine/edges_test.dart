@@ -60,6 +60,24 @@ void main() {
     expect(h.permissionRequests.map((r) => r['tool_name']), ['ExitPlanMode']);
   });
 
+  test('ExitPlanMode out of plan mode: the user is not asked, the model is '
+      'told to carry the plan out', () async {
+    // A model that took the plan mode it had left as standing called it
+    // again and again for an approval it already had.
+    h = await Harness.start(permissionMode: 'acceptEdits');
+    h.model.script.addAll([
+      Reply.tool('ExitPlanMode', {}),
+      Reply.text('on it'),
+    ]);
+    h.onPermission = (request) async => fail('asked: $request');
+    await h.turn('go');
+    expect(h.permissionRequests, isEmpty);
+    expect(
+      '${h.toolResults.single['content']}',
+      contains('do not call ExitPlanMode again'),
+    );
+  });
+
   test('a plan sent rather than written is kept in its file, which the '
       'user is shown', () async {
     // #298: the file named was not there, and its tab said so.
@@ -268,6 +286,79 @@ void main() {
       );
     });
 
+    test('the model set for agents, forced: over inherit and the call\'s, '
+        'as the CLI', () async {
+      h = await Harness.start(
+        environment: {
+          'CLAUDE_CODE_SUBAGENT_MODEL': 'sub-model',
+          'CLAUDE_CODE_SUBAGENT_MODEL_FORCE': '1',
+        },
+      );
+      final main = <ModelRequest>[];
+      final sub = <ModelRequest>[];
+      h.model.route = (request) {
+        if (!jsonEncode((request.body['messages'] as List).first)
+            .contains('SUB:')) {
+          main.add(request);
+          return null;
+        }
+        sub.add(request);
+        return Reply.text('found');
+      };
+      h.model.script.addAll([
+        Reply.tool('Agent', {
+          'description': 'Look',
+          'prompt': 'SUB: look',
+          'subagent_type': 'Explore',
+          'run_in_background': false,
+        }),
+        Reply.tool('Agent', {
+          'description': 'Plan',
+          'prompt': 'SUB: plan',
+          'subagent_type': 'Plan',
+          'model': 'haiku',
+          'run_in_background': false,
+        }),
+        Reply.text('done'),
+      ]);
+      await h.turn('go');
+      expect([for (final r in sub) r.model], ['sub-model', 'sub-model']);
+      final agent = (main.first.body['tools'] as List)
+          .cast<Map<String, Object?>>()
+          .firstWhere((tool) => tool['name'] == 'Agent');
+      expect(
+        (agent['input_schema'] as Map)['properties'] as Map,
+        isNot(contains('model')),
+      );
+      expect('${agent['description']}', contains('there is none to pick'));
+    });
+
+    test('unforced, inherit stands: Explore on the session\'s model', () async {
+      h = await Harness.start(
+        environment: {'CLAUDE_CODE_SUBAGENT_MODEL': 'sub-model'},
+      );
+      final sub = <ModelRequest>[];
+      h.model.route = (request) {
+        if (!jsonEncode((request.body['messages'] as List).first)
+            .contains('SUB:')) {
+          return null;
+        }
+        sub.add(request);
+        return Reply.text('found');
+      };
+      h.model.script.addAll([
+        Reply.tool('Agent', {
+          'description': 'Look',
+          'prompt': 'SUB: look',
+          'subagent_type': 'Explore',
+          'run_in_background': false,
+        }),
+        Reply.text('done'),
+      ]);
+      await h.turn('go');
+      expect(sub.single.model, isNot('sub-model'));
+    });
+
     test('stopped with the turn', () async {
       h = await Harness.start();
       h.model.delay = const Duration(milliseconds: 200);
@@ -462,7 +553,8 @@ void main() {
     expect('${bad['content']}', contains('not valid JSON'));
     expect('${u16['content']}', allOf(contains('héllo'), contains('wörld')));
     expect(jsonEncode(pdf['content']), contains('application/pdf'));
-    expect(jsonEncode(pages['content']), contains('application/pdf'));
+    // Never the whole document for pages it cannot give.
+    expect('${pages['content']}', contains('at most 20'));
     expect(edit['is_error'], isNot(isTrue));
     final written = File(p.join(h.cwd, 'u16.txt')).readAsBytesSync();
     expect(written.sublist(0, 2), [0xFF, 0xFE]);

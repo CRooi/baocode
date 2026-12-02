@@ -22,6 +22,7 @@ import 'package:baocode/sidebar/sidebar.dart';
 import 'package:baocode/sidebar/sidebar_times.dart';
 import 'package:baocode/theme/code_font.dart';
 import 'package:baocode/theme/codicons.dart';
+import 'package:baocode/theme/svg_icons.dart';
 import 'package:baocode/theme/workbench_theme.dart';
 import 'package:baocode/workspace/chat_grid_view.dart';
 import 'package:baocode/workspace/chat_drag.dart';
@@ -312,17 +313,31 @@ void main() {
     await tester.pump();
     expect(background.status, ThreadStatus.running);
 
+    Finder told(String label) => find.descendant(
+      of: find.byType(Sidebar),
+      matching: find.byWidgetPredicate(
+        (widget) => widget is Semantics && widget.properties.label == label,
+      ),
+    );
+    // Folded away at work, its project's header spins as its row would.
+    await tester.tap(inSidebar(find.text('api-gateway')));
+    await tester.pump();
+    expect(told('Running 1'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: told('Running 1'),
+        matching: find.byType(PixelLoader),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(inSidebar(find.text('api-gateway')));
+    await tester.pump();
+
     await runUntilQuestion(tester, background.session);
     expect(background.status, ThreadStatus.needsInput);
 
     // Folded away, its project's header shows its dot, after the name.
-    Finder dot() => find.descendant(
-      of: find.byType(Sidebar),
-      matching: find.byWidgetPredicate(
-        (widget) =>
-            widget is Semantics && widget.properties.label == 'Needs input',
-      ),
-    );
+    Finder dot() => told('Needs input 1');
     expect(dot(), findsNothing);
     await tester.tap(inSidebar(find.text('api-gateway')));
     await tester.pump();
@@ -462,15 +477,30 @@ void main() {
     await tester.pump();
     expect(row(), findsOneWidget);
 
+    // Gone at once, deleted a moment later: called off meanwhile, nothing
+    // of it changed.
     await menu('Delete');
-    await tester.tap(find.widgetWithText(GestureDetector, 'Delete').last);
+    expect(workspace.threads, isNot(contains(thread)));
+    expect(row(), findsNothing);
+    expect(find.text('Deleted “Throttle”'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
     await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Undo'), findsNothing);
+    expect(workspace.threads, contains(thread));
+    expect(thread.archived, isTrue);
+    expect(row(), findsOneWidget);
+
+    // Left be: deleted for good.
+    await menu('Delete');
+    await tester.pump(Workspace.deleteDelay);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Undo'), findsNothing);
     expect(workspace.threads, isNot(contains(thread)));
     expect(row(), findsNothing);
   });
 
   testWidgets('the archived button\'s menu unarchives them all, or deletes '
-      'them all once confirmed', (tester) async {
+      'them all a moment later', (tester) async {
     final workspace = await pumpApp(tester);
     final archived = workspace.threads.skip(1).take(2).toList();
     void archive() {
@@ -497,22 +527,32 @@ void main() {
 
     archive();
     await tester.pump();
-    await menu('Delete All Archived…');
-    expect(find.text('Delete archived agents?'), findsOneWidget);
-    await tester.tap(find.widgetWithText(GestureDetector, 'Delete').last);
-    await tester.pump(const Duration(milliseconds: 300));
+    await menu('Delete All Archived');
     for (final thread in archived) {
       expect(workspace.threads, isNot(contains(thread)));
     }
     expect(workspace.threads, isNotEmpty);
     expect(inSidebar(find.textContaining('Archived')), findsNothing);
+    expect(find.text('Deleted 2 agents'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(archived.every((thread) => thread.archived), isTrue);
+    expect(inSidebar(find.text('Archived · 2')), findsOneWidget);
+    await menu('Delete All Archived');
+    await tester.pump(Workspace.deleteDelay);
+    await tester.pump(const Duration(milliseconds: 300));
+    for (final thread in archived) {
+      expect(workspace.threads, isNot(contains(thread)));
+    }
   });
 
   testWidgets('shown, the archived agents\' heading has the same menu, on a '
       'right click or its … button (#90)', (tester) async {
     final workspace = await pumpApp(tester);
     final archived = workspace.threads.skip(1).take(2).toList();
-    final heading = inSidebar(find.text('Archived'));
+    final heading = inSidebar(
+      find.text('${archived.first.project.name} · archived'),
+    );
     Future<void> archiveAndShow() async {
       for (final thread in archived) {
         workspace.setArchived(thread, true);
@@ -526,7 +566,7 @@ void main() {
     await archiveAndShow();
     await tester.tap(heading, buttons: kSecondaryButton);
     await tester.pump(const Duration(milliseconds: 200));
-    expect(find.text('Delete All Archived…'), findsOneWidget);
+    expect(find.text('Delete All Archived'), findsOneWidget);
     await tester.tap(find.text('Unarchive All'));
     await tester.pump(const Duration(milliseconds: 300));
     expect(archived.where((thread) => thread.archived), isEmpty);
@@ -539,10 +579,8 @@ void main() {
     await tester.pump();
     await tester.tap(inSidebar(find.byIcon(Icons.more_horiz_rounded)));
     await tester.pump(const Duration(milliseconds: 200));
-    await tester.tap(find.text('Delete All Archived…'));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Delete archived agents?'), findsOneWidget);
-    await tester.tap(find.widgetWithText(GestureDetector, 'Delete').last);
+    await tester.tap(find.text('Delete All Archived'));
+    await tester.pump(Workspace.deleteDelay);
     await tester.pump(const Duration(milliseconds: 300));
     for (final thread in archived) {
       expect(workspace.threads, isNot(contains(thread)));
@@ -609,18 +647,13 @@ void main() {
     );
     expect(workspace.threads.where((thread) => thread.archived), hasLength(13));
 
-    expect(inSidebar(find.text('Archived')), findsOneWidget);
-    expect(
-      inSidebar(find.textContaining(RegExp(r'^Chat here0 .*here$'))),
-      findsOneWidget,
-    );
     // Not listed under a project of its own, but among the archived ones,
-    // its project named on its row, as any there.
-    expect(
-      inSidebar(find.textContaining(RegExp(r'^Chat monad0 .*monad$'))),
-      findsOneWidget,
-    );
-    expect(inSidebar(find.text('monad')), findsNothing);
+    // under a heading of its folder, as any there.
+    expect(inSidebar(find.text(r'C:\here · archived')), findsOneWidget);
+    expect(inSidebar(find.text(r'C:\monad · archived')), findsOneWidget);
+    expect(inSidebar(find.text('Chat here0')), findsOneWidget);
+    expect(inSidebar(find.text('Chat monad0')), findsOneWidget);
+    expect(inSidebar(find.text(r'C:\monad')), findsNothing);
   });
 
   testWidgets('shown, the archived agents are scrolled to', (tester) async {
@@ -663,7 +696,11 @@ void main() {
     expect(
       tester
           .getRect(scrollable)
-          .contains(tester.getCenter(inSidebar(find.text('Archived')))),
+          .contains(
+            tester.getCenter(
+              inSidebar(find.textContaining(' · archived')).first,
+            ),
+          ),
       isTrue,
     );
   });
@@ -1397,6 +1434,28 @@ void main() {
     );
   });
 
+  testWidgets('an agent at work shows past the five most recent', (
+    tester,
+  ) async {
+    final workspace = await pumpKept(
+      tester,
+      KeptCatalog([for (var i = 1; i <= 7; i++) kept('a$i', '/tmp/a', i)]),
+    );
+    expect(inSidebar(find.text('Chat a7')), findsNothing);
+    final working = keptThread(workspace, 'a7');
+    working.session.send(const ComposerMessage(text: 'go'));
+    await tester.pump();
+    expect(working.shownStatus, ThreadStatus.running);
+    // Long at work, the others touched since: the oldest.
+    working.updatedAt = DateTime(2000);
+    workspace.rename(keptThread(workspace, 'a1'), 'Chat a1');
+    await tester.pump();
+    expect(inSidebar(find.text('Chat a7')), findsOneWidget);
+    expect(inSidebar(find.text('Chat a6')), findsNothing);
+    working.session.stop();
+    await tester.pump(const Duration(seconds: 5));
+  });
+
   testWidgets('the only project has a plain header that does not fold', (
     tester,
   ) async {
@@ -1470,7 +1529,9 @@ void main() {
       KeptCatalog([kept('a1', '/tmp/a', 1), kept('b1', '/tmp/b', 2)]),
     );
     final collapse = inSidebar(
-      find.widgetWithIcon(SidebarIconButton, Codicons.collapseAll),
+      find.byWidgetPredicate(
+        (w) => w is SidebarIconButton && w.icon == SvgIcons.collapseAll,
+      ),
     );
     expect(collapse, findsOneWidget);
     expect(inSidebar(find.text('Chat a1')), findsOneWidget);
@@ -1481,7 +1542,9 @@ void main() {
     expect(inSidebar(find.text('Chat b1')), findsNothing);
 
     final expand = inSidebar(
-      find.widgetWithIcon(SidebarIconButton, Codicons.expandAll),
+      find.byWidgetPredicate(
+        (w) => w is SidebarIconButton && w.icon == SvgIcons.expandAll,
+      ),
     );
     await tester.tap(expand);
     await tester.pump();
@@ -1588,9 +1651,22 @@ void main() {
     expect(keptThread(workspace, 'a1').archived, isTrue);
     expect(keptThread(workspace, 'a2').archived, isTrue);
     expect(inSidebar(find.text('Chat a1')), findsNothing);
+    // Nothing of it left to list, the folder goes with them (#862).
+    expect(inSidebar(find.text('a')), findsNothing);
+    expect(workspace.isHidden(keptThread(workspace, 'a1').project), isTrue);
 
-    // Off the list until it is opened again...
+    // Off the list at once, done a moment later: called off meanwhile...
     await pickFromMenu(tester, 'b', 'Remove from List');
+    expect(inSidebar(find.text('b')), findsNothing);
+    expect(find.text('Removed “b” from the list'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(inSidebar(find.text('b')), findsOneWidget);
+
+    // ...else, a moment later, until it is opened again...
+    await pickFromMenu(tester, 'b', 'Remove from List');
+    await tester.pump(Workspace.deleteDelay);
+    await tester.pump(const Duration(milliseconds: 300));
     expect(inSidebar(find.text('b')), findsNothing);
     expect(inSidebar(find.text('Chat b1')), findsNothing);
     await tester.runAsync(() => workspace.openFolder('/tmp/b'));
@@ -1600,6 +1676,8 @@ void main() {
 
     // ...or a session there is new.
     await pickFromMenu(tester, 'b', 'Remove from List');
+    await tester.pump(Workspace.deleteDelay);
+    await tester.pump(const Duration(milliseconds: 300));
     workspace.select(keptThread(workspace, 'a1'));
     await tester.runAsync(workspace.refresh);
     await tester.pump();
@@ -1615,7 +1693,7 @@ void main() {
     await tester.runAsync(workspace.refresh);
     await tester.pump();
     expect(inSidebar(find.text('Chat b2')), findsOneWidget);
-    expect(workspace.isHidden(workspace.selected.project), isFalse);
+    expect(workspace.isHidden(keptThread(workspace, 'b2').project), isFalse);
   });
 
   testWidgets('pinned projects stay on top, dragged among themselves; kept '
@@ -1674,6 +1752,56 @@ void main() {
     await pickFromMenu(tester, 'b', 'Unpin');
     expect(order(), ['a', 'b', 'c']);
     expect(pin, findsOneWidget);
+  });
+
+  testWidgets('projects follow their latest agent until dragged; the '
+      'grouping menu switches back', (tester) async {
+    final store = MemoryPreferenceStore();
+    final catalog = KeptCatalog([
+      kept('a1', '/tmp/a', 30),
+      kept('b1', '/tmp/b', 10),
+      kept('c1', '/tmp/c', 20),
+    ]);
+    var workspace = await pumpKept(tester, catalog, preferences: store);
+    List<String> order() => [
+      for (final project in workspace.sidebarProjectsHere) project.name,
+    ];
+    Future<void> pick(String item) async {
+      await tester.tap(inSidebar(find.text('By project')));
+      await tester.pump();
+      await tester.tap(find.text(item));
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+
+    expect(workspace.projectSort, ProjectSort.recent);
+    expect(order(), ['b', 'c', 'a']);
+
+    // Dragged on top: in the user's order from then on.
+    await mouseDrag(
+      tester,
+      tester.getCenter(inSidebar(find.text('a'))),
+      () => tester.getTopLeft(inSidebar(find.text('b'))) + const Offset(20, 2),
+    );
+    expect(workspace.projectSort, ProjectSort.manual);
+    expect(order(), ['a', 'b', 'c']);
+
+    await pick('Recent activity');
+    expect(order(), ['b', 'c', 'a']);
+    // The order dragged is kept for when it is back.
+    await pick('Manual');
+    expect(order(), ['a', 'b', 'c']);
+
+    // The next run.
+    await tester.pumpWidget(const SizedBox());
+    workspace = await pumpKept(tester, catalog, preferences: store);
+    expect(workspace.projectSort, ProjectSort.manual);
+    expect(order(), ['a', 'b', 'c']);
+
+    // Grouped by date, there is no project order to pick.
+    await pick('Date');
+    await tester.tap(inSidebar(find.text('By date')));
+    await tester.pump();
+    expect(find.text('Manual'), findsNothing);
   });
 
   testWidgets('agents and projects keep the order they are dragged to', (
@@ -2468,7 +2596,7 @@ void main() {
   );
 
   testWidgets(
-    'a batch deletion confirms once and removes only selected chats',
+    'a batch deletion asks nothing, and deletes only the chats selected',
     (tester) async {
       final workspace = await pumpKept(
         tester,
@@ -2485,15 +2613,11 @@ void main() {
         buttons: kSecondaryButton,
       );
       await tester.pump();
-      await tester.tap(find.text('Delete 2 Agents…'));
+      await tester.tap(find.text('Delete 2 Agents'));
       await tester.pump();
-      expect(find.text('Delete agents?'), findsOneWidget);
-      expect(
-        find.textContaining('2 agents and their conversations'),
-        findsOneWidget,
-      );
-      await tester.tap(find.widgetWithText(GestureDetector, 'Delete').last);
-      await tester.pump();
+      expect(find.text('Deleted 2 agents'), findsOneWidget);
+      await tester.pump(Workspace.deleteDelay);
+      await tester.pump(const Duration(milliseconds: 300));
       expect(
         workspace.threads.map((thread) => thread.record?.id),
         contains('a1'),
@@ -2508,4 +2632,141 @@ void main() {
       );
     },
   );
+
+  testWidgets('switching the selected agent slides the highlight smoothly', (
+    tester,
+  ) async {
+    await pumpKept(
+      tester,
+      KeptCatalog([
+        kept('a1', '/tmp/a', 1),
+        kept('a2', '/tmp/a', 2),
+        kept('a3', '/tmp/a', 3),
+        kept('a4', '/tmp/a', 4),
+      ]),
+    );
+    Finder rowOf(String title) => find.ancestor(
+      of: inSidebar(find.text(title)),
+      matching: find.byType(IdeListRow),
+    );
+    final slideFill = inSidebar(
+      find.byKey(const ValueKey('sidebar.selectionSlide.fill')),
+    );
+    final slideOutline = inSidebar(
+      find.byKey(const ValueKey('sidebar.selectionSlide.outline')),
+    );
+
+    // Start settled on a1.
+    await tester.tap(inSidebar(find.text('Chat a1')));
+    await tester.pumpAndSettle();
+    expect(slideFill, findsNothing);
+    final topA1 = tester.getTopLeft(rowOf('Chat a1')).dy;
+    final topA4 = tester.getTopLeft(rowOf('Chat a4')).dy;
+    expect(topA4, greaterThan(topA1));
+
+    // Clicking a4 starts the slide at a1 and hides a4's static selection box.
+    await tester.tap(inSidebar(find.text('Chat a4')));
+    await tester.pump();
+    expect(slideFill, findsOneWidget);
+    expect(slideOutline, findsOneWidget);
+    expect(tester.widget<IdeListRow>(rowOf('Chat a4')).paintSelection, isFalse);
+    expect(tester.getTopLeft(slideFill).dy, closeTo(topA1, 0.5));
+
+    // Mid-animation, the highlight is between a1 and a4.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    final midY = tester.getTopLeft(slideFill).dy;
+    expect(midY, greaterThan(topA1 + 1));
+    expect(midY, lessThan(topA4 - 1));
+
+    // Settled, the overlay disappears and a4 paints its own highlight again.
+    await tester.pumpAndSettle();
+    expect(slideFill, findsNothing);
+    expect(slideOutline, findsNothing);
+    expect(tester.widget<IdeListRow>(rowOf('Chat a4')).selected, isTrue);
+    expect(tester.widget<IdeListRow>(rowOf('Chat a4')).paintSelection, isTrue);
+  });
+
+  testWidgets('rapid keyboard navigation retargets the sliding highlight and '
+      'multi-select cancels it', (tester) async {
+    await pumpKept(
+      tester,
+      KeptCatalog([
+        kept('a1', '/tmp/a', 1),
+        kept('a2', '/tmp/a', 2),
+        kept('a3', '/tmp/a', 3),
+        kept('a4', '/tmp/a', 4),
+      ]),
+    );
+    Finder rowOf(String title) => find.ancestor(
+      of: inSidebar(find.text(title)),
+      matching: find.byType(IdeListRow),
+    );
+    final slideFill = inSidebar(
+      find.byKey(const ValueKey('sidebar.selectionSlide.fill')),
+    );
+
+    // Open a1 so the initial untouched chat is dismissed and a1 is row 0,
+    // then focus the sidebar list on a1.
+    await clickChat(tester, 'Chat a1');
+    await tester.pumpAndSettle();
+    await clickChat(tester, 'Chat a2', holding: multiSelectKey);
+    await tester.sendKeyEvent(LogicalKeyboardKey.home);
+    await tester.pumpAndSettle();
+    final topA1 = tester.getTopLeft(rowOf('Chat a1')).dy;
+    final topA2 = tester.getTopLeft(rowOf('Chat a2')).dy;
+    final topA4 = tester.getTopLeft(rowOf('Chat a4')).dy;
+
+    // Move down to a2, advance halfway, then press End to jump to a4.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final midFirst = tester.getTopLeft(slideFill).dy;
+    expect(midFirst, greaterThan(topA1));
+    expect(midFirst, lessThan(topA2));
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.end);
+    await tester.pump();
+    // Retargets from the in-flight position without snapping back to a1.
+    expect(tester.getTopLeft(slideFill).dy, closeTo(midFirst, 0.5));
+
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final midSecond = tester.getTopLeft(slideFill).dy;
+    expect(midSecond, greaterThan(midFirst));
+    expect(midSecond, lessThan(topA4));
+
+    // Extending selection into multi-select immediately cancels the slide.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(slideFill, findsNothing);
+    expect(tester.widget<IdeListRow>(rowOf('Chat a3')).paintSelection, isTrue);
+    expect(tester.widget<IdeListRow>(rowOf('Chat a4')).paintSelection, isTrue);
+  });
+
+  testWidgets('selection slide respects reduced motion', (tester) async {
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    await pumpKept(
+      tester,
+      KeptCatalog([kept('a1', '/tmp/a', 1), kept('a2', '/tmp/a', 2)]),
+    );
+    final slideFill = inSidebar(
+      find.byKey(const ValueKey('sidebar.selectionSlide.fill')),
+    );
+    await tester.tap(inSidebar(find.text('Chat a1')));
+    await tester.pump();
+    await tester.tap(inSidebar(find.text('Chat a2')));
+    await tester.pump();
+    expect(slideFill, findsNothing);
+    final rowA2 = find.ancestor(
+      of: inSidebar(find.text('Chat a2')),
+      matching: find.byType(IdeListRow),
+    );
+    expect(tester.widget<IdeListRow>(rowA2).paintSelection, isTrue);
+  });
 }

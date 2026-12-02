@@ -8,10 +8,15 @@ import 'package:baocode/ide/ide_hover.dart';
 import 'package:baocode/ide/ide_button.dart';
 import 'package:baocode/ide/ide_back_button.dart';
 import 'package:baocode/ide/ide_spinning.dart';
+import 'package:baocode/models/featured_upstreams.dart';
+import 'package:baocode/theme/codicons.dart';
 import 'package:baocode/kernel/claude_code/claude_core_setting.dart';
 import 'package:baocode/kernel/claude_code/claude_haiku.dart';
+import 'package:baocode/models/claude_resets.dart';
 import 'package:baocode/models/codex/codex_service.dart';
 import 'package:baocode/models/codex/codex_usage.dart';
+import 'package:baocode/models/magpie.dart';
+import 'package:baocode/models/magpie_follow.dart';
 import 'package:baocode/models/model_provider.dart';
 import 'package:baocode/models/model_providers.dart';
 import 'package:baocode/models/secret_store.dart';
@@ -20,11 +25,14 @@ import 'package:baocode/settings/pages/model_dialogs.dart';
 import 'package:baocode/settings/pages/models_page.dart';
 import 'package:baocode/settings/pages/settings_widgets.dart';
 import 'package:baocode/workspace/workspace.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:baocode/chat/widgets/pixel_loader.dart';
+
+import '../models/claude_resets_test.dart';
 
 /// Accounts signed in to by hand: [finish] ends the sign-in under way.
 class _FakeCodex extends CodexService {
@@ -175,6 +183,9 @@ void main() {
     CodexService? codex,
     ModelTester testModel = testModelThroughClaudeCode,
     Workspace? workspace,
+    Future<List<FeaturedUpstream>>? featured,
+    MagpieFollow? magpie,
+    ClaudeResetsService? claudeResets,
   }) async {
     tester.view.physicalSize = const Size(1000, 1600);
     tester.view.devicePixelRatio = 1;
@@ -188,6 +199,9 @@ void main() {
             testModel: testModel,
             codex: codex,
             workspace: workspace,
+            featured: featured,
+            magpie: magpie,
+            claudeResets: claudeResets,
           ),
         ),
       ),
@@ -220,6 +234,108 @@ void main() {
     await tester.pump();
     // No page of its own to open, nor delete.
     expect(find.text('Connection'), findsNothing);
+  });
+
+  testWidgets('the built-in provider shows its limit resets; one is used '
+      'only once confirmed', (tester) async {
+    final api = FakeClaudeResetsApi(claudeUsageWithResets());
+    final service = ClaudeResetsService(
+      api,
+      now: () => DateTime.utc(2026, 11, 11, 2),
+    );
+    await pump(tester, claudeResets: service);
+    await tester.pump();
+    expect(find.text('2 resets'), findsOneWidget);
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    Future<void> hover() async {
+      await mouse.addPointer(location: Offset.zero);
+      await mouse.moveTo(tester.getCenter(find.text('2 resets')));
+      await tester.pump();
+      await tester.pump(ideHoverDelay + const Duration(milliseconds: 150));
+    }
+
+    await hover();
+    expect(find.text('Claude limit resets'), findsOneWidget);
+    expect(
+      find.text(
+        'Clears 5h (6% used), Weekly (43% used), Fable weekly (0% used)',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Usable now'), findsOneWidget);
+    // The other one, queued after it, has no button of its own.
+    expect(
+      find.textContaining('Waits its turn: usable once the one above is used'),
+      findsOneWidget,
+    );
+    expect(find.text('Use This One…'), findsOneWidget);
+
+    // Cancelled: nothing sent.
+    await tester.tap(find.text('Use This One…'));
+    await tester.pumpAndSettle();
+    expect(find.text('Use a Claude limit reset?'), findsOneWidget);
+    expect(
+      find.textContaining('One full limit reset (November 2026)'),
+      findsWidgets,
+    );
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(api.claims, isEmpty);
+
+    await mouse.removePointer();
+    await hover();
+    await tester.tap(find.text('Use This One…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Reset Now'));
+    await tester.pumpAndSettle();
+    expect(api.claims.single.$1, 'full-reset-2611');
+    expect(find.text('Reset: 5h, Weekly'), findsOneWidget);
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('the usable reset is listed first; the server refusing it '
+      'as not the next one is told in plain words', (tester) async {
+    // The later expiring one is the server's next: it comes first.
+    final api = FakeClaudeResetsApi(
+      claudeUsageWithResets(next: 'launch-2610-fable'),
+    )..claimAnswer = {'result': 'ineligible', 'reason': 'not_next_grant'};
+    final service = ClaudeResetsService(
+      api,
+      now: () => DateTime.utc(2026, 11, 11, 2),
+    );
+    await pump(tester, claudeResets: service);
+    await tester.pump();
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    await mouse.addPointer(location: Offset.zero);
+    await mouse.moveTo(tester.getCenter(find.text('2 resets')));
+    await tester.pump();
+    await tester.pump(ideHoverDelay + const Duration(milliseconds: 150));
+    expect(
+      tester.getTopLeft(find.text('New model launch: one Fable reset')).dy,
+      lessThan(
+        tester.getTopLeft(find.text('One full limit reset (November 2026)')).dy,
+      ),
+    );
+    expect(find.text('Use This One…'), findsOneWidget);
+
+    await tester.tap(find.text('Use This One…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Reset Now'));
+    await tester.pumpAndSettle();
+    expect(api.claims.single.$1, 'launch-2610-fable');
+    expect(
+      find.text(
+        'Another reset is the one usable now; nothing was used. '
+        'Refresh and try again.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('on BaoCode\'s own core there is no built-in provider: '
@@ -640,6 +756,40 @@ void main() {
       findsOneWidget,
     );
 
+    // Its error copied: from the result, or from its row's menu (#1267).
+    final copied = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    await tester.tap(find.text('Failed'));
+    await tester.pump();
+    expect(copied.single, contains('401 Unauthorized'));
+    await tester.tap(
+      find
+          .byWidgetPredicate(
+            (widget) =>
+                widget is IdeActionButton && widget.tooltip == 'More Actions',
+          )
+          .last,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Copy Error'));
+    await tester.pumpAndSettle();
+    expect(copied, hasLength(2));
+    expect(copied.last, copied.first);
+
     // A test under way stops as the page closes.
     await tester.tap(find.text('Test All'));
     await tester.pump();
@@ -861,6 +1011,74 @@ void main() {
     expect(find.text('Authentication'), findsNothing);
   });
 
+  testWidgets('Gemini-compatible protocol can be picked on a provider and '
+      'per model, with /v1beta hints and Gemini badge', (tester) async {
+    await providers.save(
+      const ModelProvider(
+        id: 'gw',
+        name: 'Relay',
+        protocol: ProviderProtocol.openaiResponses,
+        baseUrl: 'https://relay.example',
+        models: [ProviderModel(id: 'gemini-4-carbon')],
+      ),
+    );
+    await pump(tester);
+    await tester.tap(find.text('Relay'));
+    await tester.pumpAndSettle();
+
+    // Pick Gemini-compatible on the model in Edit Model dialog.
+    await tester.tap(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is IdeActionButton && widget.tooltip == 'More Actions',
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit…'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ModelEditDialog), findsOneWidget);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ModelEditDialog),
+        matching: find.text('As the upstream (OpenAI Responses)'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Gemini-compatible').last);
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'https://relay.example/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    expect(
+      providers.provider('gw')!.models.single.protocol,
+      ProviderProtocol.gemini,
+    );
+    expect(find.text('Gemini'), findsOneWidget);
+
+    // Switch the provider's own protocol to Gemini-compatible too.
+    await tester.tap(find.text('OpenAI Responses'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Gemini-compatible').last);
+    await tester.pumpAndSettle();
+    expect(providers.provider('gw')!.protocol, ProviderProtocol.gemini);
+    expect(find.textContaining('/v1beta'), findsWidgets);
+    // Custom URLs shows Gemini's {model} endpoint preview.
+    await tester.tap(find.text('Custom URLs'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'https://relay.example/v1beta/models/{model}:streamGenerateContent?alt=sse',
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('a ChatGPT upstream\'s models have no endpoint of their own', (
     tester,
   ) async {
@@ -1007,19 +1225,20 @@ void main() {
     expect(provider.models.single.protocol, isNull);
   });
 
-  testWidgets('deleting an upstream asks first, and takes its key', (
-    tester,
-  ) async {
+  testWidgets('deleting an upstream is in the header, asks first, '
+      'and takes its key (#429)', (tester) async {
     await providers.save(const ModelProvider(id: 'gw', name: 'Gateway'));
     await providers.setKey('gw', 'sk');
     await pump(tester);
     await tester.tap(find.text('Gateway'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Advanced'));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Delete Upstream').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Delete Upstream').last);
+    // Visible right beside the title without expanding Advanced.
+    expect(find.text('Delete Upstream'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Delete Upstream')).dy,
+      lessThan(tester.getTopLeft(find.text('Connection')).dy),
+    );
+    await tester.tap(find.text('Delete Upstream'));
     await tester.pumpAndSettle();
     expect(find.text('Delete “Gateway”?'), findsOneWidget);
     await tester.tap(find.text('Delete'));
@@ -1029,8 +1248,34 @@ void main() {
     expect(find.text('Add Upstream'), findsWidgets);
   });
 
-  testWidgets('an upstream duplicated: its models, settings and key, '
-      'opened in its place (#177)', (tester) async {
+  testWidgets('an Antigravity upstream is deleted in the header, no advanced '
+      'or duplicate', (tester) async {
+    await providers.save(
+      const ModelProvider(
+        id: 'agy',
+        name: 'Antigravity',
+        protocol: ProviderProtocol.agy,
+      ),
+    );
+    await pump(tester);
+    await tester.tap(find.text('Antigravity'));
+    await tester.pumpAndSettle();
+    expect(find.text('Advanced'), findsNothing);
+    expect(find.text('Duplicate Upstream'), findsNothing);
+    expect(find.text('Delete Upstream'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Delete Upstream')).dy,
+      lessThan(tester.getTopLeft(find.text('Connection')).dy),
+    );
+    await tester.tap(find.text('Delete Upstream'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(providers.providers, isEmpty);
+  });
+
+  testWidgets('an upstream duplicated from the header: its models, settings '
+      'and key, opened in its place (#177, #429)', (tester) async {
     await providers.save(
       const ModelProvider(
         id: 'gw',
@@ -1044,11 +1289,17 @@ void main() {
     await pump(tester);
     await tester.tap(find.text('Gateway'));
     await tester.pumpAndSettle();
+    expect(find.text('Duplicate Upstream'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Duplicate Upstream')).dy,
+      lessThan(tester.getTopLeft(find.text('Connection')).dy),
+    );
+    // Not duplicated under Advanced.
     await tester.tap(find.text('Advanced'));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Duplicate Upstream').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Duplicate Upstream').last);
+    expect(find.text('Duplicate Upstream'), findsOneWidget);
+    expect(find.text('Delete Upstream'), findsOneWidget);
+    await tester.tap(find.text('Duplicate Upstream'));
     await tester.pumpAndSettle();
     final copy = providers.providers.last;
     expect(copy.id, isNot('gw'));
@@ -1059,6 +1310,22 @@ void main() {
     expect(await providers.key(copy.id), 'sk');
     expect(find.text('Gateway Copy'), findsWidgets);
     expect(providers.provider('gw'), isNotNull);
+  });
+
+  testWidgets('a magpie upstream has Delete in the header, no Duplicate, '
+      'and narrow widths stack cleanly (#429)', (tester) async {
+    await providers.save(Magpie.provider('magpie'));
+    await pump(tester);
+    tester.view.physicalSize = const Size(420, 1200);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('magpie'));
+    await tester.pumpAndSettle();
+    expect(find.text('Duplicate Upstream'), findsNothing);
+    expect(find.text('Delete Upstream'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Delete Upstream')).dy,
+      lessThan(tester.getTopLeft(find.text('Connection')).dy),
+    );
   });
 
   testWidgets('the models gone upstream are removed at once, asked first, '
@@ -1625,5 +1892,229 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(find.text('Address after sign-in'), findsNothing);
+  });
+
+  group('magpie', () {
+    var status = const MagpieStatus(installed: true, version: '0.13.0');
+    MagpieFollow follow() => MagpieFollow(
+      providers: providers,
+      probe: () async => status,
+      list: (provider, key) async => const [
+        RemoteModel('auto/claude-opus-5-5', label: 'Opus · routing group'),
+        RemoteModel('deepseek/deepseek-v4', label: 'DeepSeek V4 · DeepSeek'),
+        RemoteModel('yiyuan/gpt-image-2', kind: ModelKind.image),
+      ],
+      claudeSettings: () async => null,
+    );
+
+    setUp(() {
+      status = const MagpieStatus(installed: true, version: '0.13.0');
+    });
+
+    testWidgets('not here: not offered', (tester) async {
+      status = const MagpieStatus();
+      await pump(tester, magpie: follow());
+      await tester.pump();
+      expect(find.text('Connect magpie'), findsNothing);
+    });
+
+    testWidgets('here: connected in one click, its models followed', (
+      tester,
+    ) async {
+      final magpie = follow();
+      await pump(tester, magpie: magpie);
+      await tester.pump();
+      await tester.tap(find.text('Connect magpie'));
+      await tester.pumpAndSettle();
+      final provider = providers.providers.single;
+      expect(provider.followsMagpie, isTrue);
+      expect(await providers.key(provider.id), Magpie.key);
+      expect(
+        {
+          for (final model in provider.models)
+            if (model.enabled) model.id,
+        },
+        {'auto/claude-opus-5-5', 'yiyuan/gpt-image-2'},
+      );
+      // Its page: the gateway, not an address or a key to fill in.
+      expect(find.text('magpie Gateway'), findsOneWidget);
+      expect(find.textContaining('Running · 127.0.0.1:3425'), findsOneWidget);
+      expect(find.text('Base URL'), findsNothing);
+      expect(find.text('Fetch from Upstream…'), findsNothing);
+      expect(find.text('Add Model…'), findsNothing);
+      // Back in the list: marked as following, and offered no more.
+      await tester.tap(find.byType(IdeBackButton));
+      await tester.pumpAndSettle();
+      expect(find.text('Follows magpie'), findsOneWidget);
+      expect(find.text('Connect magpie'), findsNothing);
+    });
+
+    testWidgets('not running: said so in the list', (tester) async {
+      await providers.save(Magpie.provider('magpie'));
+      status = const MagpieStatus(installed: true);
+      await pump(tester, magpie: follow());
+      await tester.pumpAndSettle();
+      expect(find.textContaining("magpie isn't running"), findsOneWidget);
+    });
+  });
+
+  group('upstream reordering', () {
+    Future<void> saveThree() async {
+      for (final (id, name, url) in const [
+        ('a', 'Alpha', 'https://a.example.com'),
+        ('b', 'Beta', 'https://b.example.com'),
+        ('c', 'Gamma', 'https://c.example.com'),
+      ]) {
+        await providers.save(ModelProvider(id: id, name: name, baseUrl: url));
+      }
+    }
+
+    double top(WidgetTester tester, String name) =>
+        tester.getTopLeft(find.text(name)).dy;
+
+    /// Drags [name]'s row onto [onto]'s, over its upper or lower half.
+    Future<void> drag(
+      WidgetTester tester,
+      String name,
+      String onto, {
+      required bool after,
+    }) async {
+      final box = tester.getRect(
+        find.ancestor(of: find.text(onto), matching: find.byType(Row)).last,
+      );
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.text(name)),
+        kind: PointerDeviceKind.mouse,
+      );
+      await gesture.moveBy(Offset(0, after ? 20 : -20));
+      await tester.pump();
+      await gesture.moveTo(
+        Offset(box.center.dx, after ? box.bottom - 4 : box.top + 4),
+      );
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('a single upstream shows no drag handle', (tester) async {
+      await providers.save(
+        const ModelProvider(
+          id: 'a',
+          name: 'Alpha',
+          baseUrl: 'https://a.example.com',
+        ),
+      );
+      await pump(tester);
+      expect(find.byIcon(Codicons.gripper), findsNothing);
+    });
+
+    testWidgets('dragging an upstream row over another reorders the list', (
+      tester,
+    ) async {
+      await saveThree();
+      await pump(tester);
+      // Claude Code's own row is not among them.
+      expect(find.byIcon(Codicons.gripper), findsNWidgets(3));
+
+      await drag(tester, 'Gamma', 'Alpha', after: false);
+      expect(providers.providers.map((p) => p.id), ['c', 'a', 'b']);
+      expect(top(tester, 'Gamma'), lessThan(top(tester, 'Alpha')));
+
+      await drag(tester, 'Gamma', 'Beta', after: true);
+      expect(providers.providers.map((p) => p.id), ['a', 'b', 'c']);
+      expect(top(tester, 'Beta'), lessThan(top(tester, 'Gamma')));
+
+      // Clicking an upstream still opens its settings page.
+      await tester.tap(find.text('Alpha'));
+      await tester.pumpAndSettle();
+      expect(find.text('Connection'), findsOneWidget);
+    }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
+
+    testWidgets('user order overrides featured site and magpie placement', (
+      tester,
+    ) async {
+      await providers.save(Magpie.provider('magpie'));
+      await providers.save(
+        const ModelProvider(
+          id: 'beta',
+          name: 'Beta',
+          baseUrl: 'https://api.beta.example.com',
+        ),
+      );
+      await providers.save(
+        const ModelProvider(
+          id: 'plain',
+          name: 'Plain',
+          baseUrl: 'https://plain.example.com',
+        ),
+      );
+      final featured = [
+        FeaturedUpstream(
+          id: 'beta',
+          name: 'Beta Relay',
+          url: Uri.parse('https://beta.example.com'),
+          hosts: const ['api.beta.example.com'],
+        ),
+      ];
+      final magpie = MagpieFollow(
+        providers: providers,
+        probe: () async =>
+            const MagpieStatus(installed: true, version: '0.13.0'),
+        list: (_, _) async => const [],
+        claudeSettings: () async => null,
+      );
+      await pump(tester, featured: Future.value(featured), magpie: magpie);
+      await tester.pump();
+      expect(top(tester, 'magpie'), lessThan(top(tester, 'Beta')));
+      expect(top(tester, 'Beta'), lessThan(top(tester, 'Plain')));
+
+      await drag(tester, 'Plain', 'magpie', after: false);
+      expect(providers.providersOrdered, isTrue);
+      expect(providers.providers.map((p) => p.id), ['plain', 'magpie', 'beta']);
+      expect(top(tester, 'Plain'), lessThan(top(tester, 'magpie')));
+      expect(top(tester, 'magpie'), lessThan(top(tester, 'Beta')));
+    }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
+
+    testWidgets('an upstream\'s models dragged into an order of the user\'s', (
+      tester,
+    ) async {
+      await providers.save(
+        const ModelProvider(
+          id: 'gw',
+          name: 'Gateway',
+          baseUrl: 'https://gw.example.com',
+          models: [
+            ProviderModel(id: 'beta'),
+            ProviderModel(id: 'alpha'),
+            ProviderModel(id: 'off', enabled: false),
+            ProviderModel(id: 'gamma'),
+          ],
+        ),
+      );
+      await pump(tester);
+      await tester.tap(find.text('Gateway'));
+      await tester.pumpAndSettle();
+      // By name until dragged; the unchecked one not shown.
+      expect(top(tester, 'alpha'), lessThan(top(tester, 'beta')));
+      expect(top(tester, 'beta'), lessThan(top(tester, 'gamma')));
+      expect(find.byIcon(Codicons.gripper), findsNWidgets(3));
+
+      await drag(tester, 'gamma', 'alpha', after: false);
+      final provider = providers.provider('gw')!;
+      expect(provider.modelsOrdered, isTrue);
+      // The unchecked one keeps its place among them.
+      expect(provider.sortedModels.map((m) => m.id), [
+        'gamma',
+        'alpha',
+        'beta',
+        'off',
+      ]);
+      expect(provider.enabledModels.map((m) => m.id), [
+        'gamma',
+        'alpha',
+        'beta',
+      ]);
+      expect(top(tester, 'gamma'), lessThan(top(tester, 'alpha')));
+    }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
   });
 }

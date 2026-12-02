@@ -8,6 +8,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/workbench_theme.dart' show themeColors;
 import '../chat_display_settings.dart';
 import '../chat_models.dart';
+import '../compaction_text.dart';
 import 'agent_step.dart';
 import 'markdown_view.dart';
 
@@ -28,7 +29,16 @@ class NoticeRow extends StatelessWidget {
         final parts = compaction == null
             ? [text]
             : [
-                compaction.auto ? l10n.chatCompactedAuto : l10n.chatCompacted,
+                switch (compaction) {
+                  Compaction(tooLong: true, window: null) =>
+                    l10n.noticeCompactedTooLong,
+                  Compaction(tooLong: true, :final window?) =>
+                    l10n.noticeCompactedTooLongWindow(
+                      CompactionText.compactTokens(window),
+                    ),
+                  Compaction(auto: true) => l10n.chatCompactedAuto,
+                  _ => l10n.chatCompacted,
+                },
                 if (compaction.before case final before?)
                   [
                     formatTokens(before),

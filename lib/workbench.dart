@@ -24,6 +24,7 @@ import 'chat/aside_layers.dart';
 import 'chat/chat_keys.dart';
 import 'chat/chat_models.dart' show FileChange, FileChangeKind;
 import 'chat/chat_screen.dart';
+import 'chat/session_links.dart';
 import 'chat/chat_session.dart' show ChatSession, ComposerMessage;
 import 'chat/composer/composer_files.dart' show CodeReference, ComposerFile;
 import 'chat/composer/composer_mock_data.dart' show Suggestion;
@@ -31,12 +32,15 @@ import 'chat/composer/file_drop.dart';
 import 'chat/composer/file_mentions.dart';
 import 'chat/open_editor.dart';
 import 'chat/panels/interaction_panel.dart';
+import 'chat/side_panel/file_link.dart' show FileLineRange;
 import 'chat/side_panel/file_open.dart';
 import 'chat/side_panel/file_preview.dart' show FilePreview;
+import 'chat/side_panel/shown_files.dart' show ShownFiles;
 import 'chat/side_panel/side_panel_controller.dart';
 import 'chat/side_panel/side_panel_view.dart';
 import 'chat/side_panel/web_page_opener.dart';
 import 'chat/widgets/hover_scroll_text.dart';
+import 'chat/widgets/undo_toast.dart';
 import 'customize/customization_store.dart';
 import 'customize/customizations.dart';
 import 'customize/customize_view.dart';
@@ -52,17 +56,24 @@ import 'ide/file_views.dart';
 import 'ide/file_service.dart'
     show
         IdeFileService,
+        IdeFileTooLargeException,
         byteSizeThrough,
         IdeHostFiles,
         ideIsImagePath,
+        fileByteSize,
+        fileStamp,
+        isLocalFileService,
+        localizedFileError,
         readBytesThrough,
         readFileBytes;
+import 'kernel/antigravity/agy_runtime.dart' show agyLocalBrainDir;
 import 'ide/ide_agent_edits.dart';
 import 'ide/ide_chat_history.dart';
 import 'ide/ide_chat_title.dart';
 import 'ide/ide_color_theme_picker.dart';
 import 'ide/ide_commands.dart';
 import 'ide/ide_dialog.dart';
+import 'ide/ide_hover.dart';
 import 'ide/ide_menu.dart';
 import 'models/model_welcome.dart';
 import 'models/upstream_import.dart';
@@ -88,6 +99,7 @@ import 'keybindings/keybinding_service.dart';
 import 'keybindings/window_keybindings.dart';
 import 'l10n/command_titles.dart';
 import 'l10n/l10n.dart';
+import 'link/screen_host_service.dart';
 import 'notifications/attention_host.dart';
 import 'notifications/attention_service.dart';
 import 'notifications/attention_settings.dart';
@@ -122,8 +134,11 @@ import 'window/code_args.dart';
 import 'window/window_settings.dart';
 import 'remote/open_remote.dart';
 import 'remote/project_host.dart';
+import 'remote/remote_browser.dart';
+import 'remote/remote_browser_view.dart';
 import 'remote/remote_customization_disk.dart';
 import 'remote/remote_files.dart';
+import 'remote/remote_host_dialog.dart';
 import 'remote/remote_location.dart';
 import 'remote/remote_status.dart';
 import 'remote/ssh_host.dart';
@@ -149,12 +164,15 @@ import 'workspace/new_chat_folder_bar.dart';
 import 'workspace/open_in_editor_button.dart';
 import 'workspace/pin_window_button.dart';
 import 'workspace/project_workspace.dart' show ProjectWorkspace;
+import 'workspace/temp_folder_stub.dart'
+    if (dart.library.io) 'workspace/temp_folder_io.dart'
+    show tempFolderRoots;
 import 'workspace/title_bar_double_click.dart';
 import 'workspace/window_controls.dart';
 import 'workspace/window_header/window_header.dart';
+import 'workspace/session_links_host.dart';
 import 'workspace/workspace.dart';
 import 'workspace/workspace_dialog.dart';
-import 'ide/host_paths.dart';
 import 'remote/local_tools.dart';
 import 'remote/port_forwards.dart';
 
@@ -304,6 +322,9 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// [AgentSidePanel.asks] as last seen.
   int _sidePanelAsks = 0;
 
+  /// [AgentSidePanel.gaveWay], the window's, as last seen.
+  bool _sidePanelGaveWay = false;
+
   /// The docked sidebar is sliding out, giving way to the side panel: the
   /// panel's room grows meanwhile (see [AgentSidePanelArea.roomComing]).
   bool _sidebarGivingWay = false;
@@ -341,6 +362,18 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
 
   Workspace get _workspace => widget.workspace;
 
+  /// The conversations' names and states, for each conversation's steps,
+  /// cards and strip to show and open (see [SessionLinks]).
+  late final _sessionLinks = WorkspaceSessionLinks(
+    _workspace,
+    onOpen: _openLinkedAgent,
+  );
+
+  /// A conversation named in another's steps or cards, opened as the
+  /// sidebar would: in this window.
+  void _openLinkedAgent(AgentThread thread) =>
+      _agentWindow ? _showInWindow(thread) : _openAgent(thread);
+
   /// The IDE's workspaces by folder, each kept once shown; [_noFolder]'s is
   /// its empty window.
   final Map<String, IdeWorkspace> _ideSpaces = {};
@@ -362,7 +395,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// own).
   String get _ideFolder => _ideWindow
       ? widget.window!.folder ?? _noFolder
-      : _workspace.ideFolder ?? _noFolder;
+      : _agentThread?.project.path ?? _workspace.ideFolder ?? _noFolder;
   IdeWorkbenchState? get _ide => _ideKeys[_ideFolder]?.currentState;
 
   AppWindows? get _windows => widget.windows;
@@ -385,11 +418,30 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
 
   int get _viewId => widget.window?.viewId ?? 0;
 
-  /// Whether the IDE shows: always in its own window; without them, as the
+  /// Whether the IDE shows: always in its own window; in an agent's, once
+  /// its Open in Fast Ide is clicked ([_agentInIde]); without them, as the
   /// workspace's layout says.
   bool get _showsIde =>
       _ideWindow ||
+      (_agentWindow && _agentInIde) ||
       (!_multi && !_agentWindow && _workspace.layout == WorkspaceLayout.ide);
+
+  /// Whether an agent's window shows its project's IDE in place of its
+  /// conversation: its own, not the workspace's layout, which is the main
+  /// window's (the IDE opening there was the window behind coming up).
+  bool _agentInIde = false;
+
+  /// An agent's window's Open in Fast Ide: its project's IDE here, the
+  /// agent the tab of its chat.
+  void _showAgentIde() {
+    final thread = _agentThread;
+    if (thread == null) return;
+    _workspace.openIdeChat(thread.project.path, thread);
+    setState(() => _agentInIde = true);
+  }
+
+  /// Back to Chat in an agent's window: its conversation again.
+  void _showAgentChat() => setState(() => _agentInIde = false);
 
   WindowSettings get _windowSettings =>
       WindowSettings.parse(widget.settings?.files?.settings.values ?? const {});
@@ -401,6 +453,15 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     return defaultTargetPlatform == TargetPlatform.macOS
         ? keyboard.isMetaPressed
         : keyboard.isControlPressed;
+  }
+
+  /// Whether this window is the one in front of the app's windows.
+  bool get _windowInFront {
+    if (!_multi) return true;
+    if (widget.window case final window?) {
+      return identical(_windows?.active, window);
+    }
+    return WindowControls.activeViewId == _viewId;
   }
 
   /// Whether the keyboard is in this window (each window's workbench sees
@@ -428,10 +489,13 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       // A remote project's on its host.
       backendFor: (location) => ProjectHost.of(location).terminals(backend),
       // A workspace's in its first folder (its own is only its settings).
-      pathOf: (location) => switch (_workspace.workspaceAt(location)) {
+      pathOf: (location) => switch (_workspace.multiRootAt(location)) {
         final multi? => multi.folders.firstOrNull ?? location,
         null => RemoteLocation.pathOf(location),
       },
+      // New Terminal there asks which of them.
+      foldersOf: (location) =>
+          _workspace.multiRootAt(location)?.folders ?? const [],
     )..onLastClosed = _focusCurrentChat,
     _ => null,
   }?..addListener(_terminalsChanged);
@@ -481,13 +545,18 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// [_sidePanelLast]).
   void _sidePanelChanged() {
     final asked = _sidePanel.asks != _sidePanelAsks;
+    final gaveWay = _sidePanel.gaveWay();
     if (_sidePanel.isShown == _sidePanelShown &&
         _sidePanel.atLeft == _sidePanelAtLeft &&
         !asked) {
-      // Each pane's own, shown or hidden: their panes built anew.
-      if (_panesSidePanels && mounted) setState(() {});
+      // Each pane's own, shown or hidden, and the window's given way to
+      // the conversations or back: the toggles built anew.
+      if ((_panesSidePanels || gaveWay != _sidePanelGaveWay) && mounted) {
+        setState(() => _sidePanelGaveWay = gaveWay);
+      }
       return;
     }
+    _sidePanelGaveWay = gaveWay;
     final sidebarDocked = _sidebarDocked;
     _sidePanelAtLeft = _sidePanel.atLeft;
     if (asked) {
@@ -511,16 +580,20 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// Toggle Side Panel, as the title bars' toggles show it: shown where it
   /// gave way, it is asked for again. Of agents side by side, the focused
   /// one's.
-  void _toggleSidePanel() => _sidePanel.isShown && !_sidePanelHidden
+  void _toggleSidePanel() =>
+      _sidePanel.isShown && !_sidePanelHidden && !_sidePanel.givenWay
       ? _sidePanel.hide()
       : _sidePanel.show();
 
   /// Whether the side panel shows for [thread]: of agents side by side, its
   /// pane's own; else the window's, the focused agent's.
   bool _sidePanelShownFor(AgentThread thread) => _panesSidePanels
-      ? _sidePanel.shownIn(thread.session) && !_sidePanelHidden
+      ? _sidePanel.shownIn(thread.session) &&
+            !_sidePanelHidden &&
+            !_sidePanel.gaveWay(thread.session)
       : _sidePanelShown &&
             !_sidePanelHidden &&
+            !_sidePanel.gaveWay() &&
             (_agentThread != null || identical(thread, _workspace.current));
 
   /// [thread]'s pane's side panel: hidden where it is its agent's already,
@@ -546,6 +619,11 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// Back in the app, the list picks up sessions started elsewhere (e.g.
   /// in a terminal) meanwhile.
   AppLifecycleListener? _lifecycle;
+
+  /// Picks up the open ones talked in elsewhere while the app stays in
+  /// front too (beside a terminal, say: nothing is resumed to notice),
+  /// looking at their files every so often.
+  Timer? _sessionScan;
 
   /// Notifies of the agents that want the user, keeps the count on the
   /// app's icon and the tray icon (see lib/notifications/): the main
@@ -589,6 +667,10 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     SshHosts.instance.passwords.ask = _askSshPassword;
     // The servers saved with the host picker's form.
     SshHosts.instance.savedServers = () => _workspace.sshServers;
+    // Only the currently viewed remote host may pop an interactive sign-in
+    // dialog during automatic startup restores; background hosts connect
+    // silently if cached credentials suffice and wait for Reconnect otherwise.
+    SshHosts.instance.activeHost = _activeSshHost;
     unawaited(_loadSshConfigHosts());
     FileDrops.listen(_viewId);
     if (_windows?.started ?? false) {
@@ -621,6 +703,14 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       _lifecycle = AppLifecycleListener(
         onResume: () => unawaited(_workspace.refresh()),
       );
+      _sessionScan = Timer.periodic(const Duration(seconds: 15), (_) {
+        // Only while the app is there to show it: not in the background,
+        // where the platform may pause timers anyway.
+        if (WidgetsBinding.instance.lifecycleState ==
+            AppLifecycleState.resumed) {
+          unawaited(_workspace.refreshIfChanged(modifiedAt));
+        }
+      });
       WidgetsBinding.instance.addPostFrameCallback((_) => _afterFirstFrame());
       _stopUpdateOffers = widget.settings?.updates?.listen(
         _notifications,
@@ -639,20 +729,51 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     _workspace.addListener(_restoreSidePanel);
     _restoreSidePanel();
     _workspace.addListener(_syncWorkspaceFolders);
+    _workspace.addListener(_reloadedElsewhere);
   }
 
-  /// The IDE and side panel of a multi-folder workspace show the folders
-  /// it has now.
+  /// A conversation read anew elsewhere in the workspace (its session
+  /// swapped under a thread that stays): its chat and side panel as they
+  /// were (see [_reload]).
+  void _reloadedElsewhere() {
+    for (final thread in _workspace.threads) {
+      final was = _chatSessions[thread];
+      if (was == null || identical(was, thread.session)) continue;
+      _chatSessions[thread] = thread.session;
+      _sidePanel.carryOver(was, thread.session);
+      // A chat of the conversation before is not shown again: built anew.
+      _chatKeys[thread] = GlobalKey();
+      _ideChatWidgets.remove(thread);
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// The IDE and side panel of a multi-folder workspace, or of a project
+  /// with folders added to it, show the folders it has now.
   void _syncWorkspaceFolders() {
     for (final MapEntry(key: folder, value: space) in _ideSpaces.entries) {
-      if (_workspace.workspaceAt(folder) case final multi?) {
+      if (_workspace.multiRootAt(folder) case final multi?) {
         space.roots = multi.folders;
+      } else if (space.projectFolder) {
+        space.roots = const [];
       }
     }
     for (final multi in _workspace.workspaces) {
       _sidePanel.setRoots(multi.path, multi.folders);
     }
+    // Those folders were taken out of too, theirs alone again.
+    final added = {..._workspace.projectsWithFolders};
+    for (final path in {..._projectsWithFolders, ...added}) {
+      _sidePanel.setRoots(
+        path,
+        _workspace.multiRootAt(path)?.folders ?? const [],
+      );
+    }
+    _projectsWithFolders = added;
   }
+
+  /// The projects with folders added to them, as last synced.
+  Set<String> _projectsWithFolders = const {};
 
   /// Create Workspace...: asks for its name and folders, then opens it in
   /// the IDE ([inIde]) or has a new agent work in it.
@@ -666,13 +787,12 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     }
   }
 
-  /// Add Folder to Workspace...: one picked in the file manager.
+  /// Add Folder to Workspace...: one picked in the file manager, added
+  /// to the workspace, or to the project's folder.
   Future<void> _addWorkspaceFolder(String location) async {
     final path = await WindowControls.pickDirectory();
     if (path == null || !mounted) return;
-    if (_workspace.workspaceAt(location) case final multi?) {
-      _workspace.addWorkspaceFolder(multi, path);
-    }
+    _workspace.addFolder(location, path);
   }
 
   IdeRecentWorkspace? _recentWorkspace(String path) =>
@@ -812,6 +932,12 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     );
   }
 
+  String? _activeSshHost() {
+    final location = (_agentThread ?? _workspace.current)?.project.path;
+    return (location == null ? null : RemoteLocation.hostOf(location)) ??
+        _workspace.sidebarHost;
+  }
+
   Future<SshPasswordAnswer?> _askSshPassword(
     SshPrompt prompt, {
     required bool keepable,
@@ -821,12 +947,16 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
 
   @override
   void dispose() {
+    _sessionLinks.dispose();
     ChannelGate.current?.removeListener(_channelGateChanged);
     for (final edits in _ideAgentEdits.values) {
       edits.dispose();
     }
     if (SshHosts.instance.passwords.ask == _askSshPassword) {
       SshHosts.instance.passwords.ask = null;
+    }
+    if (SshHosts.instance.activeHost == _activeSshHost) {
+      SshHosts.instance.activeHost = null;
     }
     if (StashController.current case final stash?
         when stash.showPage == _showStash) {
@@ -839,6 +969,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     _chatCode?.dispose();
     _workspace.removeListener(_restoreSidePanel);
     _workspace.removeListener(_syncWorkspaceFolders);
+    _workspace.removeListener(_reloadedElsewhere);
     _givingWayTimer?.cancel();
     _sidePanel
       ..removeListener(_sidePanelChanged)
@@ -851,6 +982,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     _looseChatFolder.dispose();
     _ideHistory.dispose();
     _lifecycle?.dispose();
+    _sessionScan?.cancel();
     _attention?.dispose();
     _starPrompt?.dispose();
     _stopUpdateOffers?.call();
@@ -964,6 +1096,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
         if (BrowserBridge.instance.supported)
           browserWelcomeCommandId: _showBrowserWelcome,
         modelWelcomeCommandId: _showModelWelcome,
+        if (_workspace.welcome != null) welcomeDemoCommandId: _showWelcomeDemo,
         ChatCommandIds.search: () => unawaited(_openPalette()),
         ..._sidePanelCommands(),
         ..._terminalCommands(),
@@ -989,6 +1122,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       if (StashController.current != null)
         stashWelcomeCommandId: _showStashWelcome,
       modelWelcomeCommandId: _showModelWelcome,
+      if (_workspace.welcome != null) welcomeDemoCommandId: _showWelcomeDemo,
       // As the sidebar's New Agent button: a folder first, without one.
       if (_workspace.sidebarProjects.isNotEmpty)
         ChatCommandIds.newChat: _newAgent
@@ -1087,10 +1221,16 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     }
   }
 
-  /// Opens a link from a terminal: a URL in the browser, a file in the IDE
-  /// at its line and column, a folder in the system's file manager.
+  /// Opens a link from a terminal: a URL in the browser, a file in the
+  /// agent's side panel at its line (in the IDE at its line and column,
+  /// with the IDE shown), a folder in the system's file manager.
   void _openTerminalLink(TerminalLink link) {
     final thread = _agentThread ?? _workspace.current;
+    if (link.type == TerminalLinkType.localFile) {
+      final line = link.line;
+      final range = line == null ? null : FileLineRange(line, line);
+      if (_openInSidePanel(FileOpenRequest(link.path!, range: range))) return;
+    }
     switch (link.type) {
       case TerminalLinkType.url:
         unawaited(openExternal(link.text));
@@ -1346,7 +1486,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       project.root,
       pathContext: RemoteLocation.pathsOf(project.path),
     ),
-  )..roots = _workspace.workspaceOf(project)?.folders;
+  )..roots = _workspace.multiRootAt(project.path)?.folders;
 
   final Map<String, FileMentions> _fileMentions = {};
 
@@ -1363,7 +1503,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       ),
       paths: RemoteLocation.pathsOf(location),
       index: index,
-      home: project.host == null ? homeDirectory : null,
+      home: () => host.home,
     );
   }
 
@@ -1374,8 +1514,8 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       _workspace.sidebarProjects.firstOrNull;
 
   /// Opens the search palette over the chat layout, on [filter]; in an
-  /// agent's window, an agent picked shows in its place, and a file opens
-  /// in the IDE's window.
+  /// agent's window, an agent picked shows in its place. A file opens in
+  /// the side panel of the agent shown; with none, in the IDE.
   Future<void> _openPalette([SearchFilter filter = SearchFilter.all]) async {
     if (_paletteOpen || !mounted) return;
     _paletteOpen = true;
@@ -1404,6 +1544,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
           _findInChat(thread, query);
         },
         onOpenFile: (path) {
+          if (_openInSidePanel(FileOpenRequest(path))) return;
           if (_windows case final windows? when _multi || _agentWindow) {
             unawaited(
               windows.showFolder(project?.path, files: [CodeTarget(path)]),
@@ -1457,6 +1598,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       ?action(browserWelcomeCommandId, Codicons.globe),
       ?action(stashWelcomeCommandId, Codicons.note),
       ?action(modelWelcomeCommandId, Codicons.sparkle),
+      ?action(welcomeDemoCommandId, Codicons.commentDiscussion),
       ?action(
         'workbench.action.toggleSidebarVisibility',
         Codicons.layoutSidebarLeft,
@@ -1587,6 +1729,13 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       label: commandCatalog[modelWelcomeCommandId]!.title,
       run: _showModelWelcome,
     ),
+    if (_workspace.welcome != null)
+      IdeCommand(
+        id: welcomeDemoCommandId,
+        category: 'Help',
+        label: commandCatalog[welcomeDemoCommandId]!.title,
+        run: _showWelcomeDemo,
+      ),
   ];
 
   // --- Feature tips ----------------------------------------------------------
@@ -1700,6 +1849,13 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   }
 
   /// Set Up a Model…, the command: what an upstream is, and adding one.
+  /// Opens the demo conversation a new user first sees, in the chat.
+  void _showWelcomeDemo() {
+    if (!mounted) return;
+    _showTipsChat();
+    unawaited(_workspace.showWelcomeDemo());
+  }
+
   void _showModelWelcome() {
     if (!mounted) return;
     unawaited(
@@ -1946,6 +2102,14 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
         focus?.context?.findAncestorStateOfType<EditableTextState>() != null,
       'terminalFocus' || 'terminalFocusInAny' => _terminals?.focused ?? false,
       ChatContextKeys.sidePanelFocus => _sidePanel.hasFocus,
+      ChatContextKeys.singlePane => switch (_workspace.current) {
+        // Close Pane's own guard, turned around: where it has nothing to
+        // close — the one pane is all the window shows, or this is an
+        // agent's window, its agent out of the panes — the keys close the
+        // window instead.
+        final thread? => !_workspace.canClosePane(thread),
+        null => true,
+      },
       'terminalProcessSupported' => _terminals != null,
       'terminalIsOpen' || 'terminalHasBeenCreated' =>
         _terminals?.current?.instances.isNotEmpty ?? false,
@@ -2075,6 +2239,16 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
               label: 'Create Workspace...',
               run: () => unawaited(_createWorkspace(inIde: true)),
             ),
+          // To a workspace, or to a project's folder (see
+          // [Workspace.multiRootAt]).
+          if (folder != _noFolder && _workspace.canAddFolders(folder))
+            IdeCommand(
+              id: IdeWorkbench.addRootFolderCommandId,
+              category: 'Workspaces',
+              label: 'Add Folder to Workspace...',
+              enabled: WindowControls.canPickDirectory,
+              run: () => unawaited(_addWorkspaceFolder(folder)),
+            ),
           command('workbench.action.openRecent', _showOpenRecent),
           command(
             'workbench.action.clearRecentlyOpened',
@@ -2140,7 +2314,13 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     _workspace.closeIdeFolder();
   }
 
+  /// Open Folder… in the IDE: a remote project's host's folders browsed,
+  /// as VS Code's in a remote window; else this machine's.
   Future<void> _pickIdeFolder() async {
+    if (_remoteBeside(_ideFolder) case (:final host, :final directory)) {
+      _openRemoteProject(host: host, directory: directory, inIde: true);
+      return;
+    }
     final held = _newWindowHeld;
     final path = await WindowControls.pickDirectory();
     if (path == null || !mounted) return;
@@ -2170,10 +2350,16 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// With windows of its own: in this one, unless ⌘ (Ctrl) was [held] or
   /// `window.openFilesInNewWindow` says a new one; from the chat's window,
   /// as the `code` command opens them.
-  void _openIdeFiles(List<String> paths, {bool held = false}) {
+  void _openIdeFiles(
+    List<String> paths, {
+    bool held = false,
+    bool local = false,
+  }) {
     if (paths.isEmpty) return;
     if (_multi) {
-      final targets = [for (final path in paths) CodeTarget(path)];
+      final targets = [
+        for (final path in paths) CodeTarget(path, local: local),
+      ];
       final newWindow = _windowSettings.fileInNewWindow(held: held);
       if (_ideWindow && !newWindow) {
         paths.forEach(_workspace.addRecentFile);
@@ -2187,7 +2373,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     _workspace.layout = WorkspaceLayout.ide;
     _afterBuild(() async {
       for (final path in paths) {
-        await _ide?.openFile(path);
+        await _ide?.openFile(path, local: local);
       }
     });
   }
@@ -2197,16 +2383,19 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   Future<void> _openLspSettings() async {
     final path = DataDirectory.current.lspSettingsFile;
     await ensureLspSettingsFile(path);
-    if (mounted) _openIdeFiles([path]);
+    if (mounted) _openIdeFiles([path], local: true);
   }
 
   Future<void> _pickIdeFiles() async {
     final held = _newWindowHeld;
+    final folder = _ideFolder;
     final paths = await WindowControls.pickOpenFiles(
-      directory: _ideFolder == _noFolder ? null : _ideFolder,
+      directory: folder == _noFolder || RemoteLocation.isRemote(folder)
+          ? null
+          : folder,
     );
     if (!mounted) return;
-    _openIdeFiles(paths, held: held);
+    _openIdeFiles(paths, held: held, local: true);
   }
 
   /// What the system asks to open (the `code` command, Finder's Open With,
@@ -2236,7 +2425,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     if (!mounted) return;
     // One window, one folder: the last given.
     if (folders.lastOrNull case final folder?) _openIdeFolder(folder);
-    _openIdeFiles(files);
+    _openIdeFiles(files, local: true);
   }
 
   /// The IDE's Open Recent: the folders and files it opened, to open again.
@@ -2275,7 +2464,11 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
         item(
           file,
           Codicons.file,
-          () => _openIdeFiles([file], held: _newWindowHeld),
+          () => _openIdeFiles(
+            [file],
+            held: _newWindowHeld,
+            local: !RemoteLocation.isRemote(file),
+          ),
         ),
     ];
     ide.showQuickPick(
@@ -2327,20 +2520,32 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
 
   /// Asks where to save [doc] of [space] (Save As…, an untitled file's
   /// first save): where it is, or in the folder; noted among the recent.
-  Future<String?> _askSavePath(IdeWorkspace space, IdeDocument doc) async {
-    // A remote project's folders are not this machine's, where the panel is.
-    final local = space.files is! IdeHostFiles;
+  Future<String?> _askSavePath(
+    IdeWorkspace space,
+    IdeDocument doc, {
+    String? host,
+  }) async {
+    final pathContext = space.pathsFor(doc);
+    final directory = doc.isUntitled
+        ? (space.hasFolder ? space.root : null)
+        : pathContext.dirname(doc.path);
+    final name = doc.isUntitled ? doc.path : pathContext.basename(doc.path);
+    // A remote project's: its host's folders, not this machine's, where
+    // the save panel is. Local tabs opened alongside a remote project still
+    // save on this machine.
+    if (host != null && !doc.isLocal) {
+      return _browseRemote(
+        RemoteBrowseRequest(
+          host: host,
+          saveName: name,
+          directory: directory,
+          connect: SshHosts.instance[host].reconnect,
+        ),
+      );
+    }
     final path = await WindowControls.pickSaveFile(
-      directory: !local
-          ? null
-          : doc.isUntitled
-          ? (space.hasFolder ? space.root : null)
-          : p.dirname(doc.path),
-      name: doc.isUntitled
-          ? doc.path
-          : local
-          ? p.basename(doc.path)
-          : hostPathsFor(doc.path).basename(doc.path),
+      directory: directory,
+      name: name,
     );
     if (path != null) _workspace.addRecentFile(path);
     return path;
@@ -2460,28 +2665,16 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     _openIdeChat(folder, forked);
   }
 
-  /// Deletes [thread]'s conversation once confirmed, as the sidebar's
-  /// Delete asks.
-  Future<void> _confirmDeleteThread(AgentThread thread) async {
+  /// Deletes [thread]'s conversation at once, a moment left to undo it,
+  /// as the sidebar's Delete does.
+  void _deleteThread(AgentThread thread) {
     final l10n = context.l10n;
-    final title = thread.localizedTitle(l10n);
-    final choice = await showIdeDialog(
+    showUndoToast(
       context,
-      message: l10n.sidebarDeleteAgentTitle,
-      detail: [
-        thread.kernel.catalog == null
-            ? l10n.sidebarDeleteAgentMessage(title)
-            : l10n.sidebarDeleteAgentMessageKernel(title, thread.kernel.label),
-        // Its asides go with it.
-        if (_workspace.asidesOf(thread).length case final asides
-            when asides > 0)
-          l10n.sidebarDeleteAsidesToo(asides),
-      ].join(' '),
-      buttons: [l10n.commonDelete],
-      type: IdeDialogType.warning,
+      l10n.sidebarAgentDeleted(thread.localizedTitle(l10n)),
+      onUndo: _workspace.deleteLater([thread]),
+      shown: Workspace.deleteDelay,
     );
-    if (choice != 0) return;
-    _workspace.delete(thread);
   }
 
   /// The IDE's chat in [folder]: its tabs over the one shown, the agent
@@ -2547,7 +2740,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
             onFork: (thread) => unawaited(_forkIdeChat(folder, thread)),
             onArchive: (thread) =>
                 _workspace.setArchived(thread, !thread.archived),
-            onDelete: (thread) => unawaited(_confirmDeleteThread(thread)),
+            onDelete: _deleteThread,
             historyOpen: historyFolder == folder,
             onHistory: () => historyFolder == folder
                 ? _closeIdeHistory(folder)
@@ -2587,8 +2780,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
                           _ideHistory.value = null;
                           unawaited(_forkIdeChat(folder, thread));
                         },
-                        onDelete: (thread) =>
-                            unawaited(_confirmDeleteThread(thread)),
+                        onDelete: _deleteThread,
                         onDismiss: () => _closeIdeHistory(folder),
                       ),
               ),
@@ -2762,6 +2954,15 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
                 ),
               ),
               ChatDragLayer(drag: _drag),
+              if (widget.settings?.link?.screenHost case final screenHost?)
+                Positioned(
+                  top: WindowControls.drawsHeader
+                      ? AppMetrics.headerHeight + 6
+                      : 6,
+                  left: AppMetrics.trafficLightsWidth + 12,
+                  right: 12,
+                  child: _RemoteScreenTopBanner(screenHost: screenHost),
+                ),
               // As the IDE's toasts: above its status bar.
               Positioned(
                 right: 8,
@@ -2783,7 +2984,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
           // progress in the window's toasts.
           child: IdeNotificationsScope(
             notifications: _notifications,
-            child: content,
+            child: SessionLinks(host: _sessionLinks, child: content),
           ),
         );
       },
@@ -2809,7 +3010,18 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
         ),
         showToggle: showToggle,
       );
-      return narrow ? _buildNarrow(body: chat) : _buildWide(body: chat);
+      // Its project's IDE, once opened here, kept built while the
+      // conversation shows (as the main window keeps its own).
+      final folder = _ideFolder;
+      final ide = _agentInIde;
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          if (ide || _ideSpaces.containsKey(folder))
+            _buildIde(folder, _ideSpace(folder), shown: ide),
+          if (!ide) narrow ? _buildNarrow(body: chat) : _buildWide(body: chat),
+        ],
+      );
     }
     final folder = _ideFolder;
     // An IDE window has its folder's alone.
@@ -2868,9 +3080,12 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
                 ? Project.at(space.root)
                 : _workspace.projectAt(path),
             visible: shown,
-            // An IDE window's way back shows the chat's window.
+            // An IDE window's way back shows the chat's window; an agent's,
+            // its conversation.
             onBack: _ideWindow
                 ? _windows!.showChat
+                : _agentWindow
+                ? _showAgentChat
                 : () => _workspace.layout = WorkspaceLayout.chat,
             backLabel: _ideWindow ? context.l10n.cmdShowChatWindow : null,
             pinned: _pinned,
@@ -2882,16 +3097,12 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
             commands: _ideCommandsFor(path),
             recentFolders: _workspace.recentFolders,
             recentWorkspaceOf: _recentWorkspace,
-            onAddFolder: _workspace.workspaceAt(path) == null
-                ? null
-                : () => unawaited(_addWorkspaceFolder(path)),
-            onRemoveFolder: switch (_workspace.workspaceAt(path)) {
-              final multi? => (folder) => _workspace.removeWorkspaceFolder(
-                multi,
-                folder,
-              ),
-              null => null,
-            },
+            onAddFolder: _workspace.canAddFolders(path)
+                ? () => unawaited(_addWorkspaceFolder(path))
+                : null,
+            onRemoveFolder: _workspace.canAddFolders(path)
+                ? (folder) => _workspace.removeFolder(path, folder)
+                : null,
             onOpenRecent: (folder) =>
                 _openIdeFolder(folder, held: _newWindowHeld),
             settings: widget.settings?.files?.settings,
@@ -3216,6 +3427,13 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
             files: host.files(root),
             languages: widget.languagesFor?.call(folder),
             git: widget.gitFor?.call(folder),
+            // A folder of this machine's: those added to it its roots
+            // besides (see [Workspace.multiRootAt]).
+            roots: _workspace.multiRootAt(folder)?.folders ?? const [],
+            gitOf: host.name == null
+                ? (folder) => widget.gitFor?.call(folder)
+                : null,
+            projectFolder: host.name == null,
             repositoryDetection: _repositoryDetection(host),
             openWorktree: (path) =>
                 widget.gitFor?.call(RemoteLocation.of(host.name, path)),
@@ -3229,7 +3447,8 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     }
     if (_ideWindow) _trackEdited(space);
     if (folder == _noFolder) space.addListener(() => _followLooseFile(space));
-    return space..askSavePath = (doc) => _askSavePath(space, doc);
+    return space
+      ..askSavePath = (doc) => _askSavePath(space, doc, host: host.name);
   });
 
   /// Where the IDE's chat is without a folder open: in that of the file in
@@ -3321,8 +3540,13 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       project: project,
       ide: ide,
       hasFolder: _ideFolder != _noFolder,
-      onBack: _ideWindow ? windows!.showChat : null,
+      onBack: _ideWindow
+          ? windows!.showChat
+          : _agentWindow
+          ? _showAgentChat
+          : null,
       backLabel: _ideWindow ? context.l10n.cmdShowChatWindow : null,
+      onOpenIde: _agentWindow ? _showAgentIde : null,
       onNewWindow: windows == null
           ? null
           : () => unawaited(windows.newWindow()),
@@ -3343,7 +3567,8 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       onToggleTerminal: ide || _terminals?.root == null
           ? null
           : _toggleTerminal,
-      sidePanelShown: _sidePanel.isShown && !_sidePanelHidden,
+      sidePanelShown:
+          _sidePanel.isShown && !_sidePanelHidden && !_sidePanel.givenWay,
       onToggleSidePanel: ide || (agent ?? _workspace.current) == null
           ? null
           : _toggleSidePanel,
@@ -3392,6 +3617,10 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// Each window's own: the same agent may show in two.
   GlobalKey _chatKey(AgentThread thread) => _chatKeys[thread] ??= GlobalKey();
   final Expando<GlobalKey> _chatKeys = Expando();
+
+  /// Each thread's session as last carried over into its chat (see
+  /// [_reloadedElsewhere]).
+  final Expando<ChatSession> _chatSessions = Expando();
 
   void _endDrag() {
     setState(() {
@@ -3447,14 +3676,16 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     bool inIde = false,
     ValueChanged<String>? onOpen,
     String? host,
+    String? directory,
     bool switchTo = false,
   }) {
     final held = _newWindowHeld;
     late final OpenRemoteFlow flow;
     flow = OpenRemoteFlow(
-      show: showQuickPick,
+      show: _showRemoteHostPicker,
+      browse: _browseRemote,
       l10n: context.l10n,
-      added: _workspace.sshHosts,
+      addedHosts: () => _workspace.sshHosts,
       labelOf: _workspace.hostLabel,
       addressOf: (host) =>
           _workspace.sshServers[host]?.address ?? RemoteLocation.hostName(host),
@@ -3480,10 +3711,56 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       },
     );
     if (host != null) {
-      flow.startAt(host);
+      flow.startAt(host, directory: directory);
     } else {
       unawaited(flow.start());
     }
+  }
+
+  /// Where a folder is picked beside [location] (a project's, the IDE's):
+  /// on its host, in the folder holding it; null where it is this
+  /// machine's, for the file manager.
+  ({String host, String directory})? _remoteBeside(String? location) {
+    final host = location == null ? null : RemoteLocation.hostOf(location);
+    if (host == null || host.isEmpty) return null;
+    final path = RemoteLocation.pathOf(location!);
+    return (
+      host: host,
+      directory: RemoteLocation.pathsOf(location).dirname(path),
+    );
+  }
+
+  /// Shows the remote host picker dialog for [request].
+  void _showRemoteHostPicker(RemoteHostPickRequest request) {
+    if (!mounted) return;
+    unawaited(showRemoteHostDialog(context, request));
+  }
+
+  /// The remote browser for [request]: the host by its name, the folders
+  /// browsed or opened there lately at its left, what it shows kept.
+  Future<String?> _browseRemote(RemoteBrowseRequest request) async {
+    if (!mounted) return null;
+    final host = request.host;
+    final recent = <String>{
+      for (final location in [
+        ..._workspace.recentFolders,
+        for (final project in _workspace.projects) project.path,
+      ])
+        if (RemoteLocation.hostOf(location) == host)
+          RemoteLocation.pathOf(location),
+    };
+    return showRemoteBrowser(
+      context,
+      request,
+      hostLabel: _workspace.hostLabel(host),
+      // Those browsed, then those opened as projects there.
+      locations: [
+        ...{..._workspace.remoteLocations(host), ...recent},
+      ],
+      onLocations: (paths) => _workspace.keepRemoteLocations(host, paths),
+      view: RemoteBrowserView.fromJson(_workspace.remoteBrowserView),
+      onView: (view) => _workspace.keepRemoteBrowserView(view.toJson()),
+    );
   }
 
   /// The hosts of `~/.ssh/config`, as last read: edited there, not with
@@ -3581,8 +3858,10 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     final host = RemoteLocation.hostOf(folder);
     if (host == null || host.isEmpty) return;
     final flow = OpenRemoteFileFlow(
-      show: showQuickPick,
+      show: _showRemoteHostPicker,
+      browse: _browseRemote,
       l10n: context.l10n,
+      addedHosts: () => _workspace.sshHosts,
       hosts: SshHosts.instance,
       onOpen: (location) {
         if (!mounted) return;
@@ -3662,10 +3941,28 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// (set as the item is built).
   Rect _statusAnchor = Rect.zero;
 
+  /// Open Folder… on the chat's side: on the current agent's host, its
+  /// folders browsed (as VS Code's in a remote window), else this
+  /// machine's in the file manager.
   Future<void> _openFolder() async {
+    if (_remoteBeside(_workspace.current?.project.path) case (
+      :final host,
+      :final directory,
+    )) {
+      _openRemoteProject(
+        host: host,
+        directory: directory,
+        onOpen: (location) => unawaited(_openedFolder(location)),
+      );
+      return;
+    }
     final path = await WindowControls.pickDirectory();
     if (path == null || !mounted) return;
-    final thread = await _workspace.openFolder(path);
+    await _openedFolder(path);
+  }
+
+  Future<void> _openedFolder(String location) async {
+    final thread = await _workspace.openFolder(location);
     _closeDrawer();
     if (mounted) _watchFirstTurn(thread);
   }
@@ -3796,7 +4093,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   );
 
   Widget _sidePanelRailOf(AgentThread thread) {
-    final multi = _workspace.workspaceAt(thread.project.path);
+    final multi = _workspace.multiRootAt(thread.project.path);
     return SidePanelRail(
       onSelect: (section) {
         if (_agentThread == null && !identical(thread, _workspace.current)) {
@@ -3824,7 +4121,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     bool windowTitleBar = true,
   }) {
     final location = thread.project.path;
-    final multi = _workspace.workspaceAt(location);
+    final multi = _workspace.multiRootAt(location);
     // Its IDE's repositories, found in the folders' subfolders as they are
     // looked for.
     if (_ideSpaces[multi?.path ?? location] case final space?) {
@@ -3869,7 +4166,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   }) {
     final (:files, :paths) = _projectFiles(thread);
     final location = thread.project.path;
-    final multi = _workspace.workspaceAt(location);
+    final multi = _workspace.multiRootAt(location);
     return AgentSidePanelView(
       panel: _sidePanel,
       session: thread.session,
@@ -3930,7 +4227,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
           : () => unawaited(_addWorkspaceFolder(location)),
       onRemoveFolder: multi == null
           ? null
-          : (folder) => _workspace.removeWorkspaceFolder(multi, folder),
+          : (folder) => _workspace.removeFolder(location, folder),
       titleBarInset: titleBarInset,
       leading: leading,
       windowTitleBar: windowTitleBar,
@@ -4042,7 +4339,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     listenable: _worktreeSignals(thread),
     builder: (context, _) {
       final project = thread.project;
-      final multi = _workspace.workspaceOf(project);
+      final multi = _workspace.multiRootAt(project.path);
       final git = multi == null ? _shownGit(thread) : null;
       return ChatQuotaBar(
         session: thread.session,
@@ -4073,7 +4370,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   /// What changes which worktree [thread]'s repositories show: where its
   /// agent works, the worktree picked, and the worktrees read.
   Listenable _worktreeSignals(AgentThread thread) {
-    final multi = _workspace.workspaceAt(thread.project.path);
+    final multi = _workspace.multiRootAt(thread.project.path);
     return Listenable.merge([
       _agentWorkPathOf(thread),
       _sidePanel,
@@ -4147,6 +4444,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   }
 
   final Map<String, Future<bool> Function(String)> _projectFileChecks = {};
+  final Map<String, Future<bool> Function(String)> _projectFolderChecks = {};
   final Map<String, Future<Uint8List> Function(String)> _projectByteReaders =
       {};
 
@@ -4188,15 +4486,104 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
         files,
         paths: paths,
       ),
+      folderExists: _projectFolderChecks[thread.project.path] ??=
+          folderExistsIn(files, paths: paths),
       // The same each build: the chat's images are kept by it.
       readBytes: _projectByteReaders[thread.project.path] ??= (path) =>
           readBytesThrough(files, path),
       sizeOf: (path) async => await byteSizeThrough(files, path) ?? 0,
+      fileStamp: isLocalFileService(files) ? fileStamp : null,
       paths: paths,
       roots: () =>
-          _workspace.workspaceAt(thread.project.path)?.folders ?? const [],
+          _workspace.multiRootAt(thread.project.path)?.folders ?? const [],
+      shownRoots: () => _shownImageRoots(thread.project.path, paths),
       home: () => ProjectHost.of(thread.project.path).home,
+      existsHere: _existsHere,
+      openOnHost: (host, path, range) =>
+          unawaited(_openOnHost(thread, embedded, host, path, range)),
     );
+  }
+
+  /// Managed and temporary folders on [location]'s host whose images may render
+  /// inline in chat messages even when created by a shell command or CLI tool
+  /// rather than a tracked file tool (Antigravity's `brain/` artifact
+  /// directory, BaoCode's `images/` directory, and the OS temp directories).
+  static List<String> _shownImageRoots(String location, p.Context paths) {
+    final host = ProjectHost.of(location);
+    if (host is LocalHost) {
+      return [
+        if (agyLocalBrainDir() case final brain? when brain.isNotEmpty) brain,
+        DataDirectory.current.imagesDir,
+        ...tempFolderRoots,
+      ];
+    }
+    final dataDir = host.dataDir;
+    return [
+      if (dataDir != null && dataDir.isNotEmpty) ...[
+        paths.join(dataDir, 'antigravity', 'home', 'antigravity-cli', 'brain'),
+        paths.join(dataDir, 'images'),
+      ],
+      if (paths.style == p.Style.posix) ...[
+        '/tmp',
+        '/private/tmp',
+        '/var/tmp',
+        '/private/var/folders',
+      ],
+    ];
+  }
+
+  /// Opens [request] in the side panel of the agent shown, as a file its
+  /// conversation names does (Customize or the stashes give way to it);
+  /// false where the IDE shows or no agent does.
+  bool _openInSidePanel(FileOpenRequest request) {
+    final thread = _agentThread ?? _workspace.current;
+    if (_showsIde || thread == null) return false;
+    _closeCustomize();
+    _sidePanel.open(thread.session, request, listAway: true);
+    return true;
+  }
+
+  /// Whether a file of this machine's is at [path].
+  static Future<bool> _existsHere(String path) =>
+      fileByteSize(path).then((_) => true, onError: (_) => false);
+
+  /// What [_openOnHost] reads of a file at most.
+  static const _onHostMax = 8 << 20;
+
+  /// Shows the file at [path] on SSH [host] (a chat's `ssh://` link to a
+  /// host other than its project's), read-only, as a copy of it here: the
+  /// chat's files are its project's host's. A failure is a notification.
+  Future<void> _openOnHost(
+    AgentThread thread,
+    bool embedded,
+    String host,
+    String path,
+    FileLineRange? range,
+  ) async {
+    final l10n = context.l10n;
+    try {
+      final client = await SshHosts.instance[host].ready;
+      final (:bytes, :size) = await client.readRange(path, 0, _onHostMax);
+      if (size > _onHostMax) throw IdeFileTooLargeException(path, size);
+      final name = RemoteLocation.pathsFor(path).basename(path);
+      final shown = ShownFiles.bytes(bytes, name: name);
+      if (shown == null || !mounted) return;
+      _fileLinks(thread, embedded: embedded).open(
+        FileOpenRequest(
+          shown,
+          range: range,
+          local: true,
+          readOnly: true,
+          preview: true,
+        ),
+      );
+    } on Object catch (error) {
+      if (!mounted) return;
+      _notifications.notify(
+        IdeSeverity.error,
+        '${RemoteLocation.hostName(host)}: ${localizedFileError(l10n, error)}',
+      );
+    }
   }
 
   /// [request] for a file's changes as the file itself where [session]'s
@@ -4389,7 +4776,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
       titleBarInset: !header && showToggle
           ? AppMetrics.trafficLightsWidth + 8
           : 12.0,
-      onOpenFile: (path) => _openIdeFiles([path]),
+      onOpenFile: (path) => _openIdeFiles([path], local: host == null),
     );
   }
 
@@ -4674,10 +5061,14 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
           project: thread.project,
           agent: thread,
           compact: !place.alone,
+          onOpenIde: _agentWindow ? _showAgentIde : null,
         ),
       ],
     ];
     final draggable = !embedded && !place.alone && _agentThread == null;
+    // The session as built with, for the reload to tell a swap from (see
+    // [_reloadedElsewhere]).
+    _chatSessions[thread] = thread.session;
     // The layout's context keys, for the chat's keybindings (see ChatKeys).
     final chat = ChatKeyScope(
       lookup: embedded ? _ideChatKeyContext : _chatKeyContext,
@@ -4729,6 +5120,7 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
             _openChange(thread, change, original),
         onOpenCode: (path, start, end) => _openCode(thread, path, start, end),
         fileLinks: _fileLinks(thread, embedded: embedded),
+        followPlan: () => _windowInFront,
         onOpenTerminalTask: embedded
             ? (task) => _ide?.showTerminalTask(task.id)
             : (task) => _sidePanel.openTerminal(thread.session, task.id),
@@ -4742,8 +5134,11 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
             : NewChatFolderBar(
                 workspace: _workspace,
                 thread: thread,
-                openRemote: (onOpen, {host}) =>
-                    _openRemoteProject(onOpen: onOpen, host: host),
+                openRemote: (onOpen, {host, directory}) => _openRemoteProject(
+                  onOpen: onOpen,
+                  host: host,
+                  directory: directory,
+                ),
               ),
         // The setup checklist, over the new agent's composer.
         startHint: switch (_tips) {
@@ -4764,6 +5159,14 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
         onSideQuestion: (question) => _askBeside(thread, question),
         onFork: (message) =>
             unawaited(_forkFromComposer(thread, message, embedded: embedded)),
+        onForkBefore: (before) => unawaited(
+          _forkFromComposer(
+            thread,
+            const ComposerMessage(text: ''),
+            embedded: embedded,
+            before: before,
+          ),
+        ),
         asideAt: _asideCards(thread, embedded: embedded),
         back: switch (_workspace.parentOf(thread)) {
           final parent? => (
@@ -4805,15 +5208,13 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
   );
 
   /// Reads [thread]'s kept session anew, its chat and side panel as they
-  /// were.
+  /// were. What a reload swaps under the thread — by hand here, by itself
+  /// in the workspace (see [_reloadedElsewhere]) — is carried over there.
   void _reload(AgentThread thread) {
     final was = thread.session;
     _workspace.reload(thread);
     if (identical(thread.session, was)) return;
-    _sidePanel.carryOver(was, thread.session);
-    // A chat of the conversation before is not shown again: built anew.
-    _chatKeys[thread] = GlobalKey();
-    _ideChatWidgets.remove(thread);
+    _reloadedElsewhere();
   }
 
   // --- Asides (/btw) -------------------------------------------------------
@@ -4831,17 +5232,23 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
 
   /// `/fork` in [thread]: copied as the sidebar's Fork does and the copy
   /// opened where [thread] shows (in the IDE's chat, as a tab of its own),
-  /// [message] sent there; a notice where [thread] cannot be copied.
+  /// [message] sent there; a notice where [thread] cannot be copied. Up to
+  /// the user's message [before] when given: a turn footer's fork.
   Future<void> _forkFromComposer(
     AgentThread thread,
     ComposerMessage message, {
     required bool embedded,
+    String? before,
   }) async {
     if (thread.id == null || !thread.session.canFork) {
       _notifications.notify(IdeSeverity.info, context.l10n.forkUnavailable);
       return;
     }
-    final forked = await _workspace.fork(thread, message: message);
+    final forked = await _workspace.fork(
+      thread,
+      message: message,
+      before: before,
+    );
     if (forked == null || !mounted) return;
     if (embedded) {
       _openIdeChat(thread.project.path, forked);
@@ -5022,10 +5429,17 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
 
   /// Shows [thread] in the IDE (its project's window, with the IDE's
   /// windows), the tab of its chat there, then [open]s in its workspace.
+  /// Already in that IDE here, opens directly without switching windows or
+  /// stealing focus.
   void _inIdeOf(
     AgentThread thread,
     Future<Object?> Function(IdeWorkspace ide) open,
   ) {
+    if (_showsIde &&
+        (_ideFolder == thread.project.path || _ideFolder == _noFolder)) {
+      unawaited(open(_ideSpace(_ideFolder)));
+      return;
+    }
     if (_windows case final windows? when _multi) {
       unawaited(() async {
         final window = await windows.showFolder(
@@ -5068,14 +5482,21 @@ class _WorkbenchState extends State<Workbench> implements WindowDelegate {
     if (!mounted) return;
     final space = _ideSpace(_ideFolder);
     for (final file in files) {
+      final isRemoteTarget = RemoteLocation.isRemote(file.path);
+      final path = isRemoteTarget
+          ? RemoteLocation.pathOf(file.path)
+          : file.path;
+      final local = file.local && !isRemoteTarget;
       if (file.line case final line?) {
         final at = LspPosition(
           math.max(0, line - 1),
           math.max(0, (file.column ?? 1) - 1),
         );
-        await space.openAt(file.path, LspRange(at, at));
+        await space.openAt(path, LspRange(at, at), local: local);
+      } else if (_ide case final ide?) {
+        await ide.openFile(path, local: local);
       } else {
-        await _ide?.openFile(file.path);
+        await space.open(path, local: local);
       }
     }
   }
@@ -5426,6 +5847,146 @@ class _EmptyWorkspace extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Non-intrusive top status pill displayed whenever a paired phone is actively
+/// viewing or controlling this computer's screen, with a one-click Stop button.
+class _RemoteScreenTopBanner extends StatelessWidget {
+  const _RemoteScreenTopBanner({required this.screenHost});
+
+  final ScreenHostService screenHost;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<RemoteScreenSessionBanner?>(
+      valueListenable: screenHost.activeBanner,
+      builder: (context, banner, _) {
+        if (banner == null) return const SizedBox.shrink();
+        final l10n = context.l10n;
+        final deviceName = banner.deviceName.isNotEmpty
+            ? banner.deviceName
+            : l10n.mobileScreenDefaultDevice;
+        final message = banner.displayName.isNotEmpty
+            ? (banner.controlling
+                  ? l10n.mobileScreenBannerControllingDisplay(
+                      deviceName,
+                      banner.displayName,
+                    )
+                  : l10n.mobileScreenBannerViewingDisplay(
+                      deviceName,
+                      banner.displayName,
+                    ))
+            : (banner.controlling
+                  ? l10n.mobileScreenBannerControlling(deviceName)
+                  : l10n.mobileScreenBannerViewing(deviceName));
+        final accent = banner.controlling ? AppColors.caution : AppColors.added;
+        final fill = Color.alphaBlend(
+          accent.withValues(alpha: 0.14),
+          AppColors.surfaceRaised,
+        );
+
+        return Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(10, 4, 4, 4),
+              decoration: BoxDecoration(
+                color: fill,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: accent.withValues(alpha: 0.45)),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.16),
+                    blurRadius: 10,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: accent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Icon(
+                    banner.controlling
+                        ? Codicons.remote
+                        : Codicons.deviceDesktop,
+                    size: 13,
+                    color: accent,
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      message,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        height: 1.2,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IdeHover(
+                    message: l10n.mobileScreenBannerStopTooltip,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        onTap: () => unawaited(screenHost.stopAll()),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.removed.withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: AppColors.removed.withValues(alpha: 0.4),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Codicons.debugStop,
+                                size: 12,
+                                color: AppColors.removed,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                l10n.mobileScreenBannerStop,
+                                style: TextStyle(
+                                  color: AppColors.removed,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

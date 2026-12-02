@@ -207,6 +207,41 @@ class ContextDetail {
       toolResults +
       attachmentTokens;
 
+  /// As told, but the tool calls' results as [results] (by tool) has
+  /// them.
+  ContextDetail withToolResults(Map<String, int> results) {
+    final told = {for (final item in toolUses) item.name};
+    return ContextDetail(
+      systemPrompt: systemPrompt,
+      systemTools: systemTools,
+      deferredTools: deferredTools,
+      mcpTools: mcpTools,
+      agents: agents,
+      memoryFiles: memoryFiles,
+      skills: skills,
+      toolUses: [
+        for (final item in toolUses)
+          ContextItem(
+            item.name,
+            item.tokens,
+            group: item.group,
+            source: item.source,
+            loaded: item.loaded,
+            results: results[item.name] ?? 0,
+          ),
+        for (final MapEntry(:key, :value) in results.entries)
+          if (!told.contains(key)) ContextItem(key, 0, results: value),
+      ],
+      attachments: attachments,
+      userMessages: userMessages,
+      assistantMessages: assistantMessages,
+      toolCalls: toolCalls,
+      toolResults: results.values.fold(0, (sum, tokens) => sum + tokens),
+      attachmentTokens: attachmentTokens,
+      autoCompactAt: autoCompactAt,
+    );
+  }
+
   /// From Claude Code's `get_context_usage` answer; null without one
   /// thing in it.
   static ContextDetail? parse(Map<Object?, Object?> usage) {
@@ -491,6 +526,7 @@ class KernelHealth {
     this.detail,
     this.missingFolder,
     this.noModel = false,
+    this.noModelNote,
   });
 
   static const idle = KernelHealth(KernelHealthStatus.idle);
@@ -511,6 +547,10 @@ class KernelHealth {
   /// Whether what it lacks is a model to run on (BaoCode's own core with
   /// no upstream turned on): offered setting one up rather than a retry.
   final bool noModel;
+
+  /// With [noModel]: said in place of the usual offer, for the user (the
+  /// welcome demo's: that it is one).
+  final String? noModelNote;
 }
 
 /// A task the kernel runs beside the conversation: a background command, a
@@ -524,6 +564,7 @@ class KernelTask {
     required this.startedAt,
     this.toolUseId,
     this.background = true,
+    this.stoppable = true,
     this.summary,
     this.outputFile,
   });
@@ -539,6 +580,9 @@ class KernelTask {
   final String? toolUseId;
   final bool background;
 
+  /// Whether the user can stop this task directly from the UI via `stop_task`.
+  final bool stoppable;
+
   /// Its last progress line, or how it ended.
   final String? summary;
 
@@ -549,6 +593,7 @@ class KernelTask {
     CommandStatus? status,
     String? summary,
     bool? background,
+    bool? stoppable,
     String? description,
     String? outputFile,
   }) => KernelTask(
@@ -559,6 +604,7 @@ class KernelTask {
     startedAt: startedAt,
     toolUseId: toolUseId,
     background: background ?? this.background,
+    stoppable: stoppable ?? this.stoppable,
     summary: summary ?? this.summary,
     outputFile: outputFile ?? this.outputFile,
   );

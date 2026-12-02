@@ -416,17 +416,21 @@ ITheme vscodeTerminalTheme([TerminalColorTheme? theme]) =>
     (theme ?? terminalColorTheme.value).toXtermTheme();
 
 /// The terminal font, as VS Code's `getFont` resolves it: the
-/// `terminal.integrated.fontFamily` families, or without one the editor's
-/// (this app's editor draws in [CodeFont.families]; see
-/// [CodeFont.terminalFamiliesShown]), then `monospace` and, on macOS,
-/// AppleBraille. On Windows the app's fallbacks ([AppFonts.windowsFallbacks],
-/// ending in `monospace`) follow them as the theme puts them.
+/// `terminal.integrated.fontFamily` families ([CodeFont.terminalFamilies]),
+/// or without one the editor's ([AppFonts.mono] and [AppFonts.monoFallbacks],
+/// as this app's editor draws code: on Windows the app's fallbacks, ending in
+/// `monospace`; on Linux the families as loaded), then `monospace` where
+/// they have not it and, on macOS, AppleBraille.
 String vscodeTerminalFontFamily() {
-  final families = [
-    ...CodeFont.terminalFamiliesShown,
-    if (AppPlatform.isWindows) ...AppFonts.windowsFallbacks else 'monospace',
-    if (AppPlatform.isMacOS) 'AppleBraille',
-  ];
+  final families = switch (CodeFont.terminalFamilies.value) {
+    final own? => [
+      ...own,
+      if (AppPlatform.isWindows) ...AppFonts.windowsFallbacks,
+    ],
+    null => [AppFonts.mono, ...AppFonts.monoFallbacks],
+  };
+  if (!families.contains('monospace')) families.add('monospace');
+  if (AppPlatform.isMacOS) families.add('AppleBraille');
   return families.map((f) => f.contains(' ') ? "'$f'" : f).join(', ');
 }
 

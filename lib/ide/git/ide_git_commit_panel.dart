@@ -39,11 +39,11 @@ import 'commit_message.dart';
 import 'git_changelists.dart';
 import 'git_model.dart';
 import 'git_partial.dart';
-import 'git_review.dart';
 import 'git_repository.dart';
 import 'git_service.dart';
 import 'ide_git_list_tree_switch.dart';
-import 'ide_git_log_view.dart' show IdeGitDiffFile;
+import 'ide_git_log_view.dart' show IdeGitDetailsFold, IdeGitDiffFile;
+import '../../workspace/islands.dart';
 import 'ide_git_merge_dialog.dart';
 import 'ide_git_stash_view.dart';
 import 'ide_scm_view.dart' show IdeScmSession;
@@ -68,17 +68,12 @@ class IdeGitCommitPanel extends StatefulWidget {
     this.hunks,
     this.changelists,
     this.onShowDiff,
-    this.onOpenAt,
     this.onAsk,
   });
 
   /// Puts a request about changes in the chat's composer (Ask AI); not
   /// offered when null.
   final ValueChanged<String>? onAsk;
-
-  /// Opens a file in the editor at a line (a review's problem); [onOpen]
-  /// at its top when null.
-  final Future<void> Function(String path, int line)? onOpenAt;
 
   /// The IDE's workspace, or the chat window's side panel's project.
   final IdeScmHost host;
@@ -135,6 +130,10 @@ class IdeGitCommitPanel extends StatefulWidget {
   final void Function(List<IdeGitDiffFile> files, int index)? onShowDiff;
 
   static const rowHeight = 22.0;
+
+  /// Folded under the Git log's table: its tabs' row alone (see
+  /// [IdeGitDetailsFold]).
+  static const foldedHeight = 38.0;
 
   @override
   State<IdeGitCommitPanel> createState() => IdeGitCommitPanelState();
@@ -262,8 +261,13 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
   IdeScmSession _sessionOf(IdeGitRepository git) =>
       identical(git, _git) ? _session : widget.sessionOf?.call(git) ?? _session;
 
-  /// The repositories listed: each of the host's, else its one.
-  List<IdeGitRepository> get _repositories {
+  /// The repositories listed: the one chosen in the log's repository menu
+  /// alone, not each of the host's.
+  List<IdeGitRepository> get _repositories => [?_git];
+
+  /// Each of the host's repositories, else its one: the changelists span
+  /// them all.
+  List<IdeGitRepository> get _allRepositories {
     final repositories = widget.host.repositories;
     if (repositories.isEmpty) return [?_git];
     return [for (final (_, git) in repositories) git];
@@ -429,13 +433,6 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
           onSelected: () =>
               setState(() => _session.runHooks = !_session.runHooks),
         ),
-        if (widget.commitMessage != null)
-          IdeMenuAction(
-            l10n.gitReviewBeforeCommit,
-            checked: _session.aiReview,
-            onSelected: () =>
-                setState(() => _session.aiReview = !_session.aiReview),
-          ),
       ],
     );
   }
@@ -484,7 +481,7 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
   Future<void> fetch() async => _run(() async => _git?.fetch());
 
   Future<void> fetchAll() => _run(() async {
-    for (final git in _repositories) {
+    for (final git in _allRepositories) {
       await git.fetch();
     }
   });
@@ -506,19 +503,50 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
         ai: widget.commitMessage,
       );
 
-  Future<void> _run(Future<void> Function() operation) async {
+  void _report(Object error, {IdeGitRepository? git}) {
+    if (!mounted) return;
+    final target = git ?? _git;
+    if (target != null &&
+        target.state?.head.upstream != null &&
+        isGitPushRejected(error)) {
+      widget.notifications.notify(
+        IdeSeverity.error,
+        '$error',
+        primary: [
+          IdeNotificationAction(
+            context.l10n.scmSyncChanges,
+            () => unawaited(_run(target.sync, git: target)),
+          ),
+        ],
+      );
+      return;
+    }
+    widget.notifications.notify(IdeSeverity.error, '$error');
+  }
+
+  Future<void> _run(
+    Future<void> Function() operation, {
+    IdeGitRepository? git,
+  }) async {
     try {
       await operation();
     } catch (error) {
-      if (mounted) widget.notifications.notify(IdeSeverity.error, '$error');
+      _report(error, git: git);
     }
   }
 
   // --- The changes ---------------------------------------------------------
 
+  static final _changes = Expando<Map<_Kind, List<IdeGitResource>>>();
+
   /// [state]'s changes by where they are listed: the conflicts, the tracked
-  /// changes (once each, staged or not), the unversioned files.
-  static Map<_Kind, List<IdeGitResource>> _changesOf(IdeGitState state) {
+  /// changes (once each, staged or not), the unversioned files. Sorted once
+  /// per state: the panel builds again on every change around it (in the
+  /// side panel, on each of the agent's events while it answers).
+  static Map<_Kind, List<IdeGitResource>> _changesOf(IdeGitState state) =>
+      _changes[state] ??= _sortChanges(state);
+
+  static Map<_Kind, List<IdeGitResource>> _sortChanges(IdeGitState state) {
     final tracked = <String, IdeGitResource>{};
     final unversioned = <IdeGitResource>[];
     for (final resource in state.group(IdeGitGroup.staged)) {
@@ -633,7 +661,8 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
       for (final git in _repositories)
         if (git.state != null) git,
     ];
-    final several = repositories.length > 1;
+    // Under its header where the host has several: which one is committed.
+    final several = _allRepositories.length > 1;
     final rows = <_Row>[];
     for (final git in repositories) {
       final state = git.state!;
@@ -693,7 +722,11 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
         }
 
         add(
-          ideScmTree(state.root, files, paths: git.service.pathContext),
+          _trees[files] ??= ideScmTree(
+            state.root,
+            files,
+            paths: git.service.pathContext,
+          ),
           depth + 1,
           group.key,
         );
@@ -717,15 +750,17 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
         addGroup(kind, files);
       }
     }
-    _pruneChangelists(repositories);
+    _pruneChangelists();
     return rows;
   }
 
   /// The changelists told which changes there are, once every repository's
   /// are known: those gone leave their lists.
-  void _pruneChangelists(List<IdeGitRepository> known) {
+  void _pruneChangelists() {
     final lists = widget.changelists;
-    if (lists == null || known.length != _repositories.length) return;
+    if (lists == null) return;
+    final known = _allRepositories;
+    if (known.any((git) => git.state == null)) return;
     final changed = {
       for (final git in known)
         for (final files in _changesOf(git.state!).values)
@@ -739,13 +774,22 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
     });
   }
 
-  static List<IdeGitResource> _filesUnder(IdeScmTreeFolder folder) => [
-    for (final node in folder.children)
-      ...switch (node) {
-        IdeScmTreeFolder() => _filesUnder(node),
-        IdeScmTreeFile(:final resource) => [resource],
-      },
-  ];
+  /// A group's files' tree, built once for the list ([_changesOf]'s, the
+  /// ignored files' as read): a changelist's part alone anew each time.
+  static final _trees = Expando<List<IdeScmTreeNode>>();
+
+  static final _under = Expando<List<IdeGitResource>>();
+
+  /// The files under [folder], gathered once for its tree: each folder
+  /// asked, from its subfolders' own.
+  static List<IdeGitResource> _filesUnder(IdeScmTreeFolder folder) =>
+      _under[folder] ??= [
+        for (final node in folder.children)
+          ...switch (node) {
+            IdeScmTreeFolder() => _filesUnder(node),
+            IdeScmTreeFile(:final resource) => [resource],
+          },
+      ];
 
   bool _hasChildren(_Row row) => row is! _FileRow;
 
@@ -1031,8 +1075,8 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
 
   /// Commits the files checked in each repository with the message (Amend:
   /// into the last commit); then, with [push], pushes them.
-  Future<void> _commit({bool push = false, bool reviewed = false}) async {
-    if (_committing || _session.reviewing != null) return;
+  Future<void> _commit({bool push = false}) async {
+    if (_committing) return;
     final l10n = context.l10n;
     final message = _session.message.text.trim();
     final amend = _session.amend;
@@ -1053,20 +1097,11 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
       );
       return;
     }
-    // Reviewed first, where asked: held back where something is wrong.
-    if (!reviewed &&
-        _session.aiReview &&
-        widget.commitMessage != null &&
-        work.isNotEmpty) {
-      return _review(hold: push);
-    }
-    setState(() {
-      _committing = true;
-      _session.reviewHeldPush = null;
-    });
+    setState(() => _committing = true);
     // In the history, whether the commit is made or not (a hook says no).
     if (message.isNotEmpty) _session.rememberMessage(message);
     final options = _session.commitOptions;
+    IdeGitRepository? pushingGit;
     try {
       if (work.isEmpty) {
         // Amend alone: the last commit's message.
@@ -1091,11 +1126,12 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
           for (final (git, _) in work) git,
           if (work.isEmpty) ?_git,
         }) {
+          pushingGit = git;
           await ideGitPushOrPublish(git);
         }
       }
     } catch (error) {
-      if (mounted) widget.notifications.notify(IdeSeverity.error, '$error');
+      _report(error, git: pushingGit);
     } finally {
       if (mounted) setState(() => _committing = false);
     }
@@ -1220,9 +1256,10 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
   }
 
   /// The files Rollback acts on from the toolbar: the row focused's, else
-  /// the checked ones.
-  List<(IdeGitRepository, List<IdeGitResource>)> get _rollbackTargets {
-    final rows = _rows;
+  /// the checked ones; [rows], the tree's.
+  List<(IdeGitRepository, List<IdeGitResource>)> _rollbackTargets(
+    List<_Row> rows,
+  ) {
     final focused = rows.where((row) => row.key == _selected).firstOrNull;
     if (focused != null) return [(focused.git, focused.files)];
     return [
@@ -1277,217 +1314,6 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
       );
     }
     return partial.isEmpty ? whole : '$whole$parts';
-  }
-
-  /// The model's review of what the commit would take; [hold], the commit
-  /// it holds back (with Push, or not), made at once where nothing blocks
-  /// it. Again while it runs, stops it.
-  Future<void> _review({bool? hold}) async {
-    final model = widget.commitMessage;
-    if (model == null) return;
-    if (_session.reviewing case final running?) {
-      running.complete();
-      return;
-    }
-    final cancel = _session.reviewing = Completer<void>();
-    setState(() {
-      _session
-        ..review = null
-        ..reviewHeldPush = null;
-    });
-    final l10n = context.l10n;
-    try {
-      final diffs = StringBuffer();
-      for (final git in _repositories) {
-        final state = git.state;
-        if (state == null || _toCommit(git).isEmpty) continue;
-        diffs.write(await _commitDiff(git, state));
-      }
-      if (cancel.isCompleted) return;
-      if (diffs.toString().trim().isEmpty) {
-        widget.notifications.notify(
-          IdeSeverity.info,
-          l10n.scmNoChangesToGenerate,
-        );
-        return;
-      }
-      final reply = await model(
-        ideGitReviewPrompt(diffs.toString(), message: _session.message.text),
-        cancel: cancel.future,
-      );
-      if (cancel.isCompleted || !mounted) return;
-      final problems = ideGitReviewProblems(reply);
-      if (hold != null && !problems.any((problem) => problem.blocks)) {
-        _session.reviewing = null;
-        setState(() => _session.review = problems.isEmpty ? null : problems);
-        await _commit(push: hold, reviewed: true);
-        return;
-      }
-      setState(() {
-        _session
-          ..review = problems
-          ..reviewHeldPush = hold;
-      });
-    } on IdeCommitMessageCancelled {
-      // Stopped.
-    } catch (error) {
-      if (!cancel.isCompleted) {
-        widget.notifications.notify(
-          IdeSeverity.error,
-          l10n.gitReviewFailed('$error'),
-        );
-      }
-    } finally {
-      if (identical(_session.reviewing, cancel)) _session.reviewing = null;
-      if (mounted) setState(() {});
-    }
-  }
-
-  /// The review under way, or what it found (each problem a click from
-  /// its line), and Commit Anyway for the commit it holds back.
-  Widget? _reviewBox(BuildContext context) {
-    final problems = _session.review;
-    final running = _session.reviewing != null;
-    if (problems == null && !running) return null;
-    final l10n = context.l10n;
-    final colors = themeColors;
-    final description = IdeListColors.description;
-    final held = _session.reviewHeldPush;
-    final header = Row(
-      children: [
-        if (running)
-          IdeSpinning(Icon(Codicons.loading, size: 14, color: description))
-        else
-          Icon(
-            problems!.isEmpty ? Codicons.pass : Codicons.checklist,
-            size: 14,
-            color: problems.isEmpty
-                ? colors['testing.iconPassed']
-                : description,
-          ),
-        const SizedBox(width: 6),
-        Expanded(
-          child: Text(
-            running
-                ? l10n.gitReviewRunning
-                : problems!.isEmpty
-                ? l10n.gitReviewClean
-                : l10n.gitReviewFound(problems.length),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-          ),
-        ),
-        if (held != null && !running) ...[
-          IdeButton(
-            label: held
-                ? l10n.gitReviewCommitAndPushAnyway
-                : l10n.gitReviewCommitAnyway,
-            secondary: true,
-            onPressed: () => unawaited(_commit(push: held, reviewed: true)),
-          ),
-          const SizedBox(width: 4),
-        ],
-        IdeActionButton(
-          icon: running ? Codicons.debugStop : Codicons.close,
-          tooltip: running ? l10n.gitReviewStop : l10n.dialogCloseDialog,
-          size: 20,
-          iconSize: 14,
-          onPressed: running
-              ? () => _session.reviewing?.complete()
-              : () => setState(() {
-                  _session
-                    ..review = null
-                    ..reviewHeldPush = null;
-                }),
-        ),
-      ],
-    );
-    final git = _git;
-    return Container(
-      constraints: const BoxConstraints(maxHeight: 160),
-      padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
-      decoration: BoxDecoration(
-        border: Border.all(
-          color: colors.get('panel.border') ?? Colors.transparent,
-        ),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          header,
-          if (problems != null && problems.isNotEmpty)
-            Flexible(
-              child: ListView(
-                shrinkWrap: true,
-                padding: const EdgeInsets.only(top: 2),
-                children: [
-                  for (final problem in problems)
-                    IdeListRow(
-                      height: 22,
-                      tooltip: problem.message,
-                      onTap: git == null
-                          ? null
-                          : () {
-                              final path = git.service.pathContext.join(
-                                git.service.root,
-                                git.service.pathContext.joinAll(
-                                  problem.path.split('/'),
-                                ),
-                              );
-                              unawaited(
-                                problem.line != null && widget.onOpenAt != null
-                                    ? widget.onOpenAt!(path, problem.line!)
-                                    : widget.onOpen(path, focusEditor: true),
-                              );
-                            },
-                      builder: (context, hovered) => Row(
-                        children: [
-                          Icon(
-                            switch (problem.severity) {
-                              IdeGitReviewSeverity.error => Codicons.error,
-                              IdeGitReviewSeverity.warning => Codicons.warning,
-                              IdeGitReviewSeverity.info => Codicons.info,
-                            },
-                            size: 14,
-                            color: switch (problem.severity) {
-                              IdeGitReviewSeverity.error =>
-                                colors['editorError.foreground'],
-                              IdeGitReviewSeverity.warning =>
-                                colors['editorWarning.foreground'],
-                              IdeGitReviewSeverity.info =>
-                                colors['editorInfo.foreground'],
-                            },
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text.rich(
-                              TextSpan(
-                                children: [
-                                  TextSpan(text: problem.message),
-                                  TextSpan(
-                                    text:
-                                        '  ${problem.path}${problem.line == null ? '' : ':${problem.line}'}',
-                                    style: TextStyle(color: description),
-                                  ),
-                                ],
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
   }
 
   /// Generates the commit message from what the commit would take (the
@@ -1558,6 +1384,9 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
           : Builder(
               builder: (context) {
                 final rows = _rows;
+                if (_fold case final fold? when fold.folded) {
+                  return _tabs(context, folded: true);
+                }
                 if (_stashTab && widget.onShowDiff != null) {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1587,7 +1416,7 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     if (widget.onShowDiff != null) _tabs(context),
-                    _toolbar(context),
+                    _toolbar(context, rows),
                     if (git.state?.operation case final operation?)
                       _operationBanner(git, operation),
                     // Past Git's status limit: what is listed is not all.
@@ -1656,26 +1485,71 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
     );
   }
 
-  /// JetBrains' Commit and Stash tabs.
-  Widget _tabs(BuildContext context) {
+  /// Its fold, under the Git log's table (see [IdeGitDetailsFold]); none
+  /// beside it, or alone.
+  IdeGitDetailsFold? get _fold =>
+      widget.onShowDiff == null ? null : IdeGitDetailsFold.of(context);
+
+  /// JetBrains' Commit and Stash tabs; under the Git log's table, Fold at
+  /// their right. [folded]: all there is of it, a press on it unfolding it.
+  Widget _tabs(BuildContext context, {bool folded = false}) {
     final l10n = context.l10n;
+    final fold = _fold;
     Widget tab(String label, bool stash) => _PanelTab(
       label: label,
       selected: _stashTab == stash,
-      onTap: () => setState(() => _stashTab = stash),
+      onTap: () {
+        setState(() => _stashTab = stash);
+        if (folded) fold?.toggle();
+      },
     );
-    return Container(
-      height: 28,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(
-            color: themeColors.get('panel.border') ?? Colors.transparent,
-          ),
-        ),
-      ),
+    // A segmented control, as the panel's views'; not islands, tabs over a
+    // line.
+    final islands = Islands.on(context);
+    final row = Container(
+      height: folded
+          ? IdeGitCommitPanel.foldedHeight
+          : islands
+          ? 10 + IslandSegment.height + 4
+          : 28,
+      padding: !islands
+          ? const EdgeInsets.symmetric(horizontal: 6)
+          : folded
+          ? const EdgeInsets.symmetric(horizontal: Islands.inset)
+          : const EdgeInsets.fromLTRB(Islands.inset, 10, Islands.inset, 4),
+      decoration: islands
+          ? null
+          : BoxDecoration(
+              border: Border(
+                bottom: BorderSide(
+                  color: themeColors.get('panel.border') ?? Colors.transparent,
+                ),
+              ),
+            ),
       child: Row(
-        children: [tab(l10n.gitCommitTab, false), tab(l10n.gitStashTab, true)],
+        crossAxisAlignment: islands
+            ? CrossAxisAlignment.center
+            : CrossAxisAlignment.stretch,
+        children: [
+          tab(l10n.gitCommitTab, false),
+          if (islands) const SizedBox(width: 2),
+          tab(l10n.gitStashTab, true),
+          if (fold != null) ...[
+            const Spacer(),
+            Center(
+              child: _FoldButton(folded: folded, onTap: fold.toggle),
+            ),
+          ],
+        ],
+      ),
+    );
+    if (!folded) return row;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: fold?.toggle,
+        child: row,
       ),
     );
   }
@@ -1687,7 +1561,8 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
     return SizedBox(
       height: 30,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
+        // The icons as far in as the card's other controls.
+        padding: EdgeInsets.symmetric(horizontal: _inset - 4),
         child: Row(
           children: [
             IdeActionButton(
@@ -1832,10 +1707,11 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
     ),
   );
 
-  Widget _toolbar(BuildContext context) {
+  /// [rows]: the tree's, as the build has them.
+  Widget _toolbar(BuildContext context, List<_Row> rows) {
     final l10n = context.l10n;
     final git = _git;
-    final rows = _rows;
+    final rollback = _rollbackTargets(rows);
     final focused = rows.where((row) => row.key == _selected).firstOrNull;
     final byDirectory = git == null ? true : _sessionOf(git).treeView;
     Widget viewSwitch({required bool labels}) => IdeGitListTreeSwitch(
@@ -1854,7 +1730,8 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
     return SizedBox(
       height: 30,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
+        // The icons as far in as the card's other controls.
+        padding: EdgeInsets.symmetric(horizontal: _inset - 4),
         child: GiveWayRow(
           children: [
             GiveWay(
@@ -1875,10 +1752,10 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
                   IdeActionButton(
                     icon: Codicons.discard,
                     tooltip: l10n.gitCommitRollback,
-                    onPressed: _rollbackTargets.isEmpty
+                    onPressed: rollback.isEmpty
                         ? null
                         : () => unawaited(() async {
-                            for (final (git, files) in _rollbackTargets) {
+                            for (final (git, files) in rollback) {
                               await _rollback(git, files);
                             }
                           }()),
@@ -2325,7 +2202,8 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
             ),
             IdeMenuAction(
               l10n.scmPush,
-              onSelected: () => unawaited(_run(() => ideGitPushOrPublish(git))),
+              onSelected: () =>
+                  unawaited(_run(() => ideGitPushOrPublish(git), git: git)),
             ),
           ],
         ],
@@ -2488,6 +2366,22 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
   /// The commit message's lines that fit in [height].
   static int lines(double height) => math.max(1, ((height - 8) / 20).floor());
 
+  /// The buttons under the message: [Islands.controlHeight] high on a
+  /// card, as [IdeButton]'s own else.
+  static const _buttonPadding = EdgeInsets.symmetric(
+    horizontal: 12,
+    vertical: (Islands.controlHeight - 16 - 2) / 2,
+  );
+
+  /// Whether it is as on a card (see [IslandStyle]): its controls in from
+  /// the edges by [Islands.inset], rounder; else as before the islands.
+  bool get _islands => Islands.on(context);
+  double get _inset => _islands ? Islands.inset : 8;
+  double get _radius => _islands ? Islands.controlRadius : 4;
+  EdgeInsets get _buttonPad => _islands
+      ? _buttonPadding
+      : const EdgeInsets.symmetric(horizontal: 8, vertical: 4);
+
   /// Under the tree: Amend, the commit message, and the buttons.
   Widget _commitArea(BuildContext context) {
     final l10n = context.l10n;
@@ -2502,7 +2396,7 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
     final busy = _committing || _repositories.any((git) => git.busy);
     final branch = git?.state?.head.branch;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+      padding: EdgeInsets.fromLTRB(_inset, 6, _inset, _inset),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -2591,10 +2485,6 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
                 ),
             ],
           ),
-          if (_reviewBox(context) case final box?) ...[
-            const SizedBox(height: 6),
-            box,
-          ],
           const SizedBox(height: 6),
           Expanded(
             child: LayoutBuilder(
@@ -2608,6 +2498,11 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
                 minLines: lines(constraints.maxHeight),
                 maxLines: lines(constraints.maxHeight),
                 lineHeight: 20,
+                padding: EdgeInsets.symmetric(
+                  horizontal: _islands ? 10 : 6,
+                  vertical: 4,
+                ),
+                radius: _radius,
                 validation: _shownValidation,
                 floatingValidation: true,
                 shortcuts: {
@@ -2628,17 +2523,6 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
                       unawaited(_commit()),
                 },
                 toggles: [
-                  if (widget.commitMessage != null)
-                    IdeActionButton(
-                      icon: _session.reviewing == null
-                          ? Codicons.checklist
-                          : Codicons.debugStop,
-                      tooltip: _session.reviewing == null
-                          ? l10n.gitReviewWithAi
-                          : l10n.gitReviewStop,
-                      size: 20,
-                      onPressed: () => unawaited(_review()),
-                    ),
                   IdeActionButton(
                     icon: Codicons.history,
                     tooltip: l10n.gitCommitMessageHistory,
@@ -2660,19 +2544,23 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
                   priority: 0,
                   compact: _generateButton(context, labeled: false),
                 ),
-                const GiveWay(SizedBox(width: 6)),
+                const GiveWay(SizedBox(width: 8)),
               ],
               GiveWay(
                 IdeButton(
                   label: l10n.gitCommitButton,
+                  padding: _buttonPad,
+                  radius: _radius,
                   onPressed: busy ? null : () => unawaited(_commit()),
                 ),
               ),
-              const GiveWay(SizedBox(width: 6)),
+              const GiveWay(SizedBox(width: 8)),
               GiveWay(
                 IdeButton(
                   label: l10n.gitCommitAndPush,
                   secondary: true,
+                  padding: _buttonPad,
+                  radius: _radius,
                   onPressed: busy ? null : () => unawaited(_commit(push: true)),
                 ),
               ),
@@ -2709,6 +2597,8 @@ class IdeGitCommitPanelState extends State<IdeGitCommitPanel>
       icon: generating ? Codicons.debugStop : Codicons.sparkle,
       label: labeled ? label : '',
       secondary: true,
+      padding: _buttonPad,
+      radius: _radius,
       onPressed: () => unawaited(_generateMessage()),
     );
     return labeled ? button : IdeHover(message: label, child: button);
@@ -2917,6 +2807,60 @@ class _DividerState extends State<_Divider> {
 }
 
 /// A tab of the panel's: Commit, Stash.
+/// Fold, or Unfold: the panel to its tabs' row, or back.
+class _FoldButton extends StatefulWidget {
+  const _FoldButton({required this.folded, required this.onTap});
+
+  final bool folded;
+  final VoidCallback onTap;
+
+  @override
+  State<_FoldButton> createState() => _FoldButtonState();
+}
+
+class _FoldButtonState extends State<_FoldButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final foreground = IdeListColors.foreground;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: Container(
+          height: IslandSegment.height,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            color: Islands.segmentFill(selected: false, hovered: _hover),
+            borderRadius: BorderRadius.circular(Islands.controlRadius),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                widget.folded
+                    ? l10n.gitCommitPanelUnfold
+                    : l10n.gitCommitPanelFold,
+                style: TextStyle(fontSize: 12, color: foreground),
+              ),
+              const SizedBox(width: 2),
+              Icon(
+                widget.folded ? Codicons.chevronUp : Codicons.chevronDown,
+                size: 14,
+                color: foreground,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _PanelTab extends StatefulWidget {
   const _PanelTab({
     required this.label,
@@ -2939,36 +2883,49 @@ class _PanelTabState extends State<_PanelTab> {
   Widget build(BuildContext context) {
     final colors = themeColors;
     final selected = widget.selected;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(
-                width: 2,
-                color: selected
-                    ? colors['panelTitle.activeBorder']
-                    : Colors.transparent,
+    final label = Text(
+      widget.label,
+      style: TextStyle(
+        fontSize: 12,
+        color: selected || _hover
+            ? colors['panelTitle.activeForeground']
+            : colors['panelTitle.inactiveForeground'],
+      ),
+    );
+    // Not islands: JetBrains', a line under the one selected.
+    if (!Islands.on(context)) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(
+                  width: 2,
+                  color: selected
+                      ? colors['panelTitle.activeBorder']
+                      : Colors.transparent,
+                ),
               ),
             ),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            widget.label,
-            style: TextStyle(
-              fontSize: 12,
-              color: selected || _hover
-                  ? colors['panelTitle.activeForeground']
-                  : colors['panelTitle.inactiveForeground'],
-            ),
+            alignment: Alignment.center,
+            child: label,
           ),
         ),
+      );
+    }
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: IslandSegment(
+        selected: selected,
+        onTap: widget.onTap,
+        child: label,
       ),
     );
   }

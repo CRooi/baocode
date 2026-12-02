@@ -3,8 +3,10 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../tools/glob_pattern.dart';
+import '../util/json.dart';
 import 'frontmatter.dart';
 import 'paths.dart';
+import 'settings.dart';
 
 /// Whose a memory file is.
 enum MemoryType { managed, user, project, local, auto }
@@ -51,6 +53,33 @@ class MemoryLoader {
   /// The lines of the agent's memory index read, at most.
   static const maxAutoMemoryLines = 200;
 
+  /// The folder the agent's own memory of [cwd] is kept in; null when
+  /// turned off (`autoMemoryEnabled`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`).
+  static String? autoMemoryDir({
+    required AgentPaths paths,
+    required AgentSettings settings,
+    required Map<String, String> environment,
+    required String cwd,
+  }) {
+    if (settings['autoMemoryEnabled'] == false) return null;
+    final off =
+        settings.env['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] ??
+        environment['CLAUDE_CODE_DISABLE_AUTO_MEMORY'];
+    if (off != null && off.isNotEmpty && off != '0' && off != 'false') {
+      return null;
+    }
+    if (asText(settings['autoMemoryDirectory']) case final dir?) {
+      return p.normalize(paths.expandHome(dir));
+    }
+    String realCwd;
+    try {
+      realCwd = Directory(cwd).resolveSymbolicLinksSync();
+    } on FileSystemException {
+      realCwd = cwd;
+    }
+    return p.join(paths.projectDir(realCwd), 'memory');
+  }
+
   /// The files for [cwd] and the [additional] folders (whose own files are
   /// read when [readAdditional]), and the agent's memory index at
   /// [autoMemory].
@@ -82,17 +111,29 @@ class MemoryLoader {
     void addRules(String folder, MemoryType type) {
       final dir = Directory(folder);
       if (!dir.existsSync()) return;
-      final rules =
-          dir
-              .listSync(recursive: true, followLinks: true)
-              .whereType<File>()
-              .where((file) => file.path.endsWith('.md'))
-              .toList()
-            ..sort((a, b) => a.path.compareTo(b.path));
+      final List<File> rules;
+      try {
+        rules =
+            dir
+                .listSync(recursive: true, followLinks: true)
+                .whereType<File>()
+                .where((file) => file.path.endsWith('.md'))
+                .toList()
+              ..sort((a, b) => a.path.compareTo(b.path));
+      } on FileSystemException {
+        return;
+      }
       for (final rule in rules) {
         final real = _real(rule.path);
         if (!seen.add(real)) continue;
-        final text = rule.readAsStringSync();
+        // One that can't be read (not text: a Finder alias named `.md`)
+        // is passed over, not the rest with it.
+        final String text;
+        try {
+          text = rule.readAsStringSync();
+        } on FileSystemException {
+          continue;
+        }
         final front = Frontmatter.parse(text);
         final globs = front.list('paths') ?? front.list('globs') ?? const [];
         final content = front.body.trim();
@@ -186,9 +227,13 @@ class MemoryLoader {
     for (final name in const ['CLAUDE.md', 'CLAUDE.local.md']) {
       final path = p.join(folder, name);
       if (loaded.contains(path) || !File(path).existsSync()) continue;
-      final content = expand(path, File(path).readAsStringSync(), {
-        _real(path),
-      }).trim();
+      final String text;
+      try {
+        text = File(path).readAsStringSync();
+      } on FileSystemException {
+        continue;
+      }
+      final content = expand(path, text, {_real(path)}).trim();
       if (content.isEmpty) continue;
       files.add(
         MemoryFile(

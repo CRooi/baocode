@@ -9,11 +9,13 @@ import 'package:baocode/chat/chat_models.dart';
 import 'package:baocode/chat/edit_detail.dart';
 import 'package:baocode/ide/ide_code_diff.dart';
 import 'package:baocode/chat/panels/activity_strip.dart';
+import 'package:baocode/chat/widgets/agent_message_card.dart';
 import 'package:baocode/chat/widgets/agent_step.dart';
 import 'package:baocode/chat/widgets/chat_item_view.dart';
 import 'package:baocode/chat/widgets/shell_highlight.dart';
 import 'package:baocode/chat/widgets/shimmer_text.dart';
 import 'package:baocode/chat/widgets/step_header.dart';
+import 'package:baocode/chat/widgets/user_message_bubble.dart';
 import 'package:baocode/chat/widgets/wheel_latch.dart';
 import 'package:baocode/ide/terminal/terminal_colors.dart';
 import 'package:baocode/kernel/kernel_types.dart';
@@ -42,6 +44,30 @@ Finder header(String text) => find.text(text, findRichText: true);
 
 void main() {
   group('steps', () {
+    testWidgets("a subagent's message: a card under its name, not the "
+        "user's bubble, and not to be edited", (tester) async {
+      var edits = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ChatItemView(
+              item: const UserMessageItem(
+                text: 'B is **done**.',
+                fromAgent: 'Count entries',
+              ),
+              onEdit: () => edits++,
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(AgentMessageCard), findsOneWidget);
+      expect(find.byType(UserMessageBubble), findsNothing);
+      expect(find.text('Count entries'), findsOneWidget);
+      expect(find.textContaining('<agent-message'), findsNothing);
+      await tester.tap(find.byType(AgentMessageCard));
+      expect(edits, 0);
+    });
+
     testWidgets('a command: its description, opening to the command and '
         'what it printed', (tester) async {
       await pumpStep(
@@ -230,8 +256,8 @@ void main() {
       );
     });
 
-    testWidgets('an edit, compact: one line with its counts, opening to '
-        'the diff', (tester) async {
+    testWidgets('an edit, compact (the default): one line with its counts, '
+        'opening to the diff', (tester) async {
       EditDetail.current.value = EditDetail.compact;
       addTearDown(() => EditDetail.current.value = EditDetail.card);
       await pumpStep(tester, edit);
@@ -699,7 +725,8 @@ void main() {
     );
   });
 
-  testWidgets('more than three subagents fold under a count', (tester) async {
+  testWidgets('more than three subagents come under a count, which folds '
+      'them', (tester) async {
     Future<void> pump(int count) => tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -728,6 +755,9 @@ void main() {
     expect(find.textContaining('subagents running'), findsNothing);
     await pump(4);
     expect(find.text('4 subagents running'), findsOneWidget);
+    expect(find.text('agent 0'), findsOneWidget);
+    await tester.tap(find.text('4 subagents running'));
+    await tester.pump();
     expect(find.text('agent 0'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
@@ -759,11 +789,8 @@ void main() {
         ),
       ),
     );
-    // Folded under a line counting them.
+    // Under a line counting them, shown.
     expect(find.text('10 background tasks running'), findsOneWidget);
-    expect(find.text('task 0'), findsNothing);
-    await tester.tap(find.text('10 background tasks running'));
-    await tester.pump();
     // That line and four rows, the strip's padding and top border.
     expect(tester.getSize(find.byType(ActivityStrip)).height, 28 * 5 + 6 + 1);
     expect(find.text('task 0').hitTestable(), findsOneWidget);
@@ -772,6 +799,10 @@ void main() {
     await tester.drag(find.text('task 0'), const Offset(0, -400));
     await tester.pump();
     expect(find.text('task 9').hitTestable(), findsOneWidget);
+    // Folded under it, clicked.
+    await tester.tap(find.text('10 background tasks running'));
+    await tester.pump();
+    expect(find.text('task 0'), findsNothing);
     // The ticking clock stopped.
     await tester.pumpWidget(const SizedBox());
   });
@@ -859,12 +890,18 @@ void main() {
     }
 
     var clock = Duration.zero;
-    Future<void> wheel(WidgetTester tester, Offset at, double dy) async {
-      clock += const Duration(milliseconds: 50);
+    Future<void> wheel(
+      WidgetTester tester,
+      Offset at,
+      double dy, {
+      double dx = 0,
+      Duration elapsed = const Duration(milliseconds: 50),
+    }) async {
+      clock += elapsed;
       final pointer = TestPointer(1, PointerDeviceKind.mouse);
       await tester.sendEventToBinding(pointer.hover(at, timeStamp: clock));
       await tester.sendEventToBinding(
-        pointer.scroll(Offset(0, dy), timeStamp: clock),
+        pointer.scroll(Offset(dx, dy), timeStamp: clock),
       );
       await tester.pump();
     }
@@ -899,6 +936,84 @@ void main() {
       await wheel(tester, const Offset(400, 200), 30);
       expect(inner.offset, 0);
       expect(outer.offset, 50);
+    });
+
+    for (final elapsed in [Duration.zero, const Duration(milliseconds: 10)]) {
+      for (final dy in [3.0, -3.0]) {
+        testWidgets('a zero-delta start leaves the inner gesture undecided '
+            '($elapsed, $dy)', (tester) async {
+          await pumpNested(tester);
+          inner.jumpTo(20);
+          await tester.pump();
+          pause();
+          const over = Offset(400, 200);
+          await wheel(tester, over, 0);
+          await wheel(tester, over, dy, elapsed: elapsed);
+          expect(inner.offset, 20 + dy);
+          expect(outer.offset, 0);
+        });
+      }
+    }
+
+    testWidgets('a zero-delta event outside does not claim an inner start', (
+      tester,
+    ) async {
+      await pumpNested(tester);
+      pause();
+      await wheel(tester, const Offset(400, 50), 0);
+      await wheel(tester, const Offset(400, 200), 30);
+      expect(inner.offset, 30);
+      expect(outer.offset, 0);
+    });
+
+    testWidgets('zero-delta events do not transfer an outer gesture inward', (
+      tester,
+    ) async {
+      await pumpNested(tester);
+      pause();
+      await wheel(tester, const Offset(400, 50), 20);
+      const over = Offset(400, 200);
+      await wheel(tester, over, 0);
+      await wheel(tester, over, 30, elapsed: Duration.zero);
+      expect(inner.offset, 0);
+      expect(outer.offset, 50);
+    });
+
+    testWidgets('a zero-delta event at the inner end does not release it', (
+      tester,
+    ) async {
+      await pumpNested(tester);
+      pause();
+      const over = Offset(400, 200);
+      await wheel(tester, over, 200);
+      await wheel(tester, over, 0);
+      await wheel(tester, over, 30);
+      expect(inner.offset, 200);
+      expect(outer.offset, 0);
+    });
+
+    testWidgets('zero-delta events do not extend an old gesture', (
+      tester,
+    ) async {
+      await pumpNested(tester);
+      pause();
+      await wheel(tester, const Offset(400, 50), 20);
+      const over = Offset(400, 200);
+      await wheel(tester, over, 0, elapsed: const Duration(milliseconds: 250));
+      await wheel(tester, over, 30, elapsed: const Duration(milliseconds: 100));
+      expect(inner.offset, 30);
+      expect(outer.offset, 20);
+    });
+
+    testWidgets('horizontal wheel events still mark an outer gesture', (
+      tester,
+    ) async {
+      await pumpNested(tester);
+      pause();
+      await wheel(tester, const Offset(400, 50), 0, dx: 20);
+      await wheel(tester, const Offset(400, 200), 30);
+      expect(inner.offset, 0);
+      expect(outer.offset, 30);
     });
 
     testWidgets('a reversed inner view (live output) scrolls the way the '

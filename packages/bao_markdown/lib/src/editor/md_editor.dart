@@ -53,6 +53,7 @@ class MarkdownEditor extends StatefulWidget {
     this.physics,
     this.onKey,
     this.onPaste,
+    this.onCopy,
     this.onPasteCopy,
     this.colorize,
     this.onClick,
@@ -87,6 +88,11 @@ class MarkdownEditor extends StatefulWidget {
   /// pasted it (files, pictures, HTML made markdown…), else the text is
   /// put in as it is.
   final Future<bool> Function()? onPaste;
+
+  /// A copy of this editor's text, before it goes on the clipboard: its
+  /// markdown as another editor of its kind is to paste it (e.g. carrying
+  /// the images its references point to); as it is without.
+  final String Function(String markdown)? onCopy;
 
   /// A paste of what an editor of its kind copied: its markdown as it is
   /// to go in (its tags numbered on from those here, say); as it is
@@ -325,6 +331,7 @@ class MarkdownEditorState extends State<MarkdownEditor>
   }
 
   bool get hasFocus => _focus.hasFocus;
+  bool get hasPrimaryFocus => _focus.hasPrimaryFocus;
 
   // --- Tables ------------------------------------------------------------------------
 
@@ -597,6 +604,11 @@ class MarkdownEditorState extends State<MarkdownEditor>
     );
   }
 
+  /// The line box of [style]'s text, whatever fonts its glyphs fall back
+  /// on; with [force] off, the least it is.
+  static StrutStyle _strutOf(TextStyle style, {bool force = true}) =>
+      StrutStyle.fromTextStyle(style, forceStrutHeight: force);
+
   /// A table's or math's line: shown as written where no widget is.
   static bool _isBlockLine(MdLineInfo info) =>
       info.isTable || info.isMath || info.kind == MdLineKind.mathLine;
@@ -681,6 +693,12 @@ class MarkdownEditorState extends State<MarkdownEditor>
           textAlign: widget.textAlign,
           textScaler: scaler,
           softWrap: true,
+          // As high as its text's font makes it, whatever falls back on
+          // others: Chinese on Windows (Microsoft YaHei UI) and a space (the
+          // text's font) sit on baselines apart, a line of both taller than
+          // one of either, and typing a space moved the text. At least that
+          // where a widget is, a picture higher than a line.
+          strutStyle: _strutOf(lineStyle, force: !display.hasWidgets),
         ),
       );
     }
@@ -1404,7 +1422,11 @@ class MarkdownEditorState extends State<MarkdownEditor>
     if (controller.isComposing) controller.composing = TextRange.empty;
   }
 
-  /// The lines around the selection, as the platform is told of them.
+  /// The most of the text the platform is told of, in characters.
+  static const _toldAtMost = 4000;
+
+  /// The text, or when long the lines around the selection, as the
+  /// platform is told of them.
   TextEditingValue _windowValue() {
     final selection = controller.selection;
     if (!selection.isValid) {
@@ -1413,16 +1435,21 @@ class MarkdownEditorState extends State<MarkdownEditor>
       return TextEditingValue.empty;
     }
     final lines = controller.lines;
-    var first = math.max(0, controller.lineAt(selection.start) - 1);
-    var last = math.min(
-      lines.lineCount - 1,
-      controller.lineAt(selection.end) + 1,
-    );
+    // Short, the text is told whole: where it starts never moves, and an
+    // input method that replaces what it put in a while ago (WeType's
+    // dictation, tidied once it ends) finds it where it was. Told the lines
+    // around the caret, the start moved down a line as a new line came
+    // in, and the replacement missed: what it put in was there again.
+    final whole = controller.length <= _toldAtMost;
+    var first = whole ? 0 : math.max(0, controller.lineAt(selection.start) - 1);
+    var last = whole
+        ? lines.lineCount - 1
+        : math.min(lines.lineCount - 1, controller.lineAt(selection.end) + 1);
     var start = lines.lineStart(first);
     var end = lines.lineEnd(last);
     var told = _tell(start, end);
     _remoteCaretOnly = false;
-    if (told.text.length > 4000) {
+    if (told.text.length > _toldAtMost) {
       final line = controller.lineAt(selection.extentOffset);
       first = last = line;
       start = lines.lineStart(line);
@@ -1758,7 +1785,7 @@ class MarkdownEditorState extends State<MarkdownEditor>
       _imeGeometryScheduled = false;
       if (!mounted || !_hasInput) return;
       final editor = context.findRenderObject();
-      if (editor is! RenderBox || !editor.hasSize) return;
+      if (editor is! RenderBox || !editor.attached || !editor.hasSize) return;
       final connection = _connection!;
       connection.setEditableSizeAndTransform(
         editor.size,
@@ -1831,6 +1858,18 @@ class MarkdownEditorState extends State<MarkdownEditor>
               MdLineKind.item) {
         _insert('\t');
       }
+      return KeyEventResult.handled;
+    }
+    // Ctrl+Y redoes too off Apple's, as Windows has it (and the Edit menu
+    // says): the defaults have only Ctrl+Shift+Z.
+    if (key == LogicalKeyboardKey.keyY &&
+        keyboard.isControlPressed &&
+        !keyboard.isShiftPressed &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isAltPressed &&
+        defaultTargetPlatform != TargetPlatform.macOS &&
+        defaultTargetPlatform != TargetPlatform.iOS) {
+      controller.redo();
       return KeyEventResult.handled;
     }
     // Home and End to the line's ends, Shift selecting to them, as an
@@ -2138,9 +2177,10 @@ class MarkdownEditorState extends State<MarkdownEditor>
   Future<void> copy({bool cut = false}) async {
     final selection = controller.selection;
     if (!selection.isValid || selection.isCollapsed) return;
+    final raw = controller.substring(selection.start, selection.end);
     final clip = MdClip(
       plain: plainText(selection.start, selection.end),
-      markdown: controller.substring(selection.start, selection.end),
+      markdown: widget.onCopy?.call(raw) ?? raw,
       fromPlain: controller.plain,
     );
     if (cut && !widget.readOnly) {
@@ -2377,9 +2417,12 @@ class MarkdownEditorState extends State<MarkdownEditor>
   Widget build(BuildContext context) {
     _reveal = _computeReveal();
     final lines = controller.lines;
+    final behavior = ScrollConfiguration.of(context);
     Widget scroll = CustomScrollView(
       key: _scrollKey,
       controller: scrollController,
+      // Its scrollbar outside the text's cursor: built below.
+      scrollBehavior: behavior.copyWith(scrollbars: false),
       physics: widget.physics,
       shrinkWrap: widget.shrinkWrap,
       slivers: [
@@ -2415,6 +2458,8 @@ class MarkdownEditorState extends State<MarkdownEditor>
                 widget.placeholder!,
                 style: widget.style.text.merge(widget.style.placeholder),
                 textScaler: _scaler,
+                // Where the text typed in shows, its first line's.
+                strutStyle: _strutOf(widget.style.text),
               ),
             ),
           ),
@@ -2426,53 +2471,62 @@ class MarkdownEditorState extends State<MarkdownEditor>
       child: Focus(
         focusNode: _focus,
         onKeyEvent: _key,
-        child: MouseRegion(
-          cursor: SystemMouseCursors.text,
-          child: RawGestureDetector(
-            behavior: HitTestBehavior.translucent,
-            gestures: {
-              _MouseSelect: GestureRecognizerFactoryWithHandlers<_MouseSelect>(
-                () => _MouseSelect(_allows),
-                (recognizer) => recognizer
-                  ..dragStartBehavior = DragStartBehavior.down
-                  ..onTapDown = _tapDown
-                  ..onTapUp = _tapUp
-                  ..onDragStart = _dragStart
-                  ..onDragUpdate = _dragUpdate
-                  ..onDragEnd = _dragEnd
-                  ..onCancel = _dragCancel,
-              ),
-              _TouchTap: GestureRecognizerFactoryWithHandlers<_TouchTap>(
-                () => _TouchTap(_allows),
-                (recognizer) => recognizer.onTapUp = (details) {
-                  if (!_focus.hasPrimaryFocus) _focus.requestFocus();
-                  _ensureInput('a tap');
-                  final at = offsetAt(details.globalPosition);
-                  if (at == null || (widget.onClick?.call(at) ?? false)) {
-                    return;
-                  }
-                  _moveTo(at, extend: false);
-                },
-              ),
-              _TouchHold: GestureRecognizerFactoryWithHandlers<_TouchHold>(
-                () => _TouchHold(_allows),
-                (recognizer) => recognizer.onLongPressStart = (details) {
-                  if (!_focus.hasPrimaryFocus) _focus.requestFocus();
-                  final at = offsetAt(details.globalPosition);
-                  if (at == null) return;
-                  final (start, end) = _wordAt(at);
-                  _select(TextSelection(baseOffset: start, extentOffset: end));
-                },
-              ),
-            },
-            child: NotificationListener<ScrollNotification>(
-              onNotification: (_) {
-                _imeGeometrySoon();
-                return false;
+        // The scrollbar the app's (none where it has none), over the text
+        // but not under its cursor: an arrow there, not the I-beam.
+        child: behavior.buildScrollbar(
+          context,
+          MouseRegion(
+            cursor: SystemMouseCursors.text,
+            child: RawGestureDetector(
+              behavior: HitTestBehavior.translucent,
+              gestures: {
+                _MouseSelect:
+                    GestureRecognizerFactoryWithHandlers<_MouseSelect>(
+                      () => _MouseSelect(_allows),
+                      (recognizer) => recognizer
+                        ..dragStartBehavior = DragStartBehavior.down
+                        ..onTapDown = _tapDown
+                        ..onTapUp = _tapUp
+                        ..onDragStart = _dragStart
+                        ..onDragUpdate = _dragUpdate
+                        ..onDragEnd = _dragEnd
+                        ..onCancel = _dragCancel,
+                    ),
+                _TouchTap: GestureRecognizerFactoryWithHandlers<_TouchTap>(
+                  () => _TouchTap(_allows),
+                  (recognizer) => recognizer.onTapUp = (details) {
+                    if (!_focus.hasPrimaryFocus) _focus.requestFocus();
+                    _ensureInput('a tap');
+                    final at = offsetAt(details.globalPosition);
+                    if (at == null || (widget.onClick?.call(at) ?? false)) {
+                      return;
+                    }
+                    _moveTo(at, extend: false);
+                  },
+                ),
+                _TouchHold: GestureRecognizerFactoryWithHandlers<_TouchHold>(
+                  () => _TouchHold(_allows),
+                  (recognizer) => recognizer.onLongPressStart = (details) {
+                    if (!_focus.hasPrimaryFocus) _focus.requestFocus();
+                    final at = offsetAt(details.globalPosition);
+                    if (at == null) return;
+                    final (start, end) = _wordAt(at);
+                    _select(
+                      TextSelection(baseOffset: start, extentOffset: end),
+                    );
+                  },
+                ),
               },
-              child: scroll,
+              child: NotificationListener<ScrollNotification>(
+                onNotification: (_) {
+                  _imeGeometrySoon();
+                  return false;
+                },
+                child: scroll,
+              ),
             ),
           ),
+          ScrollableDetails.vertical(controller: scrollController),
         ),
       ),
     );

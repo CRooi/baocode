@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 
+import '../update/version.dart';
 import 'codex/codex_api.dart';
 import 'model_provider.dart';
 
@@ -69,7 +70,52 @@ abstract final class UpstreamUrls {
     return versioned ? '$uri' : '$uri/v1';
   }
 
+  /// The base Gemini's API paths go under (`/models/…`): a bare host gets
+  /// `/v1beta`, an explicit path (such as `/v1beta`, `/v1`, `/gemini`) is
+  /// kept, and a pasted `/models` or `/models/{model}:…` endpoint (or
+  /// Google's `/v1beta/openai` bridge) is trimmed back to its base.
+  static String? geminiBase(String baseUrl) {
+    final uri = parse(baseUrl);
+    if (uri == null) return null;
+    final hadModels = RegExp(r'/models(?:/.*)?$').hasMatch(uri.path);
+    var path = uri.path.replaceFirst(RegExp(r'/+$'), '');
+    path = path.replaceFirst(RegExp(r'/models(?:/.*)?$'), '');
+    if (RegExp(
+      r'/v\d+[a-z0-9.]*/openai$',
+      caseSensitive: false,
+    ).hasMatch(path)) {
+      path = path.substring(0, path.length - '/openai'.length);
+    }
+    if (path.isEmpty) path = '/v1beta';
+    final clean = Uri(
+      scheme: uri.scheme,
+      userInfo: uri.userInfo,
+      host: uri.host,
+      port: uri.hasPort ? uri.port : null,
+      path: path,
+      query: uri.hasQuery && !hadModels ? uri.query : null,
+    );
+    return '$clean';
+  }
+
+  /// [model] encoded as a Gemini resource path under `/models/`: a leading
+  /// `models/` is stripped, and slash-separated namespaces (`vendor/model`)
+  /// keep their slashes unless any segment is empty or dot-traversal.
+  static String geminiModelPath(String model) {
+    var trimmed = model.trim();
+    if (trimmed.startsWith('models/')) {
+      trimmed = trimmed.substring('models/'.length);
+    }
+    if (trimmed.isEmpty) return '';
+    final segments = trimmed.split('/');
+    if (segments.any((s) => s.isEmpty || s == '.' || s == '..')) {
+      return Uri.encodeComponent(trimmed);
+    }
+    return segments.map(Uri.encodeComponent).join('/');
+  }
+
   static final _version = RegExp(r'^v\d+[a-z0-9.]*$', caseSensitive: false);
+  static final _geminiMethod = RegExp(r':(?:stream)?generateContent$');
 
   /// Where [provider] may list its models, to be tried in order: its own
   /// list's address ([ModelProvider.modelsUrl]) alone, when it has one,
@@ -89,11 +135,17 @@ abstract final class UpstreamUrls {
   /// rest still after: should they move it, or list at the endpoint.
   static List<Uri> modelsByBase(ModelProvider provider) =>
       switch (provider.protocol) {
-        ProviderProtocol.codex => [
-          const CodexEndpoints().models(codexVersionOf(provider)),
-        ],
+        ProviderProtocol.codex => [const CodexEndpoints().models],
+        // Listed by its accounts (AntigravityAccounts.listModels).
+        ProviderProtocol.antigravity => const [],
+        // Listed by agy itself (AgyRuntime.models).
+        ProviderProtocol.agy => const [],
         ProviderProtocol.anthropic => switch (anthropicBase(provider.baseUrl)) {
           final base? => _anthropicModels(Uri.parse(base)),
+          null => const [],
+        },
+        ProviderProtocol.gemini => switch (geminiBase(provider.baseUrl)) {
+          final base? => _geminiModels(Uri.parse(base)),
           null => const [],
         },
         _ => switch (openaiBase(provider.baseUrl)) {
@@ -101,6 +153,40 @@ abstract final class UpstreamUrls {
           null => const [],
         },
       };
+
+  /// Gemini's own `/models` under [base] first, then OpenAI-style `/v1/models`
+  /// above it: multi-protocol relays often serve Gemini's `generateContent`
+  /// under `/v1beta/models/…` while listing every model only at `/v1/models`.
+  static List<Uri> _geminiModels(Uri base) {
+    final segments = base.pathSegments.where((s) => s.isNotEmpty).toList();
+    return {
+      _appendPath(base, '/models'),
+      for (var length = segments.length; length >= 0; length--)
+        if (length == 0 || !_version.hasMatch(segments[length - 1]))
+          Uri.parse(
+            length == 0
+                ? '${base.origin}/v1/models'
+                : '${base.origin}/${segments.take(length).map(Uri.encodeComponent).join('/')}/v1/models',
+          ),
+    }.toList();
+  }
+
+  static Uri _appendPath(
+    Uri base,
+    String suffix, {
+    Map<String, String>? query,
+  }) {
+    final path = '${base.path.replaceFirst(RegExp(r'/+$'), '')}$suffix';
+    final merged = <String, String>{...base.queryParameters, ...?query};
+    return Uri(
+      scheme: base.scheme,
+      userInfo: base.userInfo,
+      host: base.host,
+      port: base.hasPort ? base.port : null,
+      path: path,
+      queryParameters: merged.isEmpty ? null : merged,
+    );
+  }
 
   static List<Uri> _anthropicModels(Uri base) => {
     for (final list in _modelLists)
@@ -155,10 +241,75 @@ abstract final class UpstreamUrls {
           final base? => switch (provider.protocol) {
             ProviderProtocol.openaiChat => Uri.parse('$base/chat/completions'),
             ProviderProtocol.openaiResponses => Uri.parse('$base/responses'),
-            ProviderProtocol.anthropic || ProviderProtocol.codex => null,
+            ProviderProtocol.anthropic ||
+            ProviderProtocol.gemini ||
+            ProviderProtocol.codex ||
+            ProviderProtocol.antigravity ||
+            ProviderProtocol.agy => null,
           },
           null => null,
         };
+
+  /// Where [provider], one of Gemini's API, takes a request for [model]:
+  /// its own endpoint ([ModelProvider.endpointUrl], whether a full method
+  /// URL, a `{model}` template or a Gemini base URL), else under its base
+  /// URL ([geminiEndpointByBase]).
+  static Uri? geminiEndpoint(
+    ModelProvider provider, {
+    required String model,
+    bool stream = true,
+  }) {
+    final target = geminiModelPath(model);
+    if (target.isEmpty) return null;
+    if (provider.endpointUrl case final raw?) {
+      if (raw.contains('{model}')) {
+        return parse(raw.replaceAll('{model}', target));
+      }
+      final uri = parse(raw);
+      if (uri == null) return null;
+      if (_geminiMethod.hasMatch(uri.path)) return uri;
+      return _geminiMethodUri(geminiBase(raw), target, stream: stream);
+    }
+    return geminiEndpointByBase(provider, model: model, stream: stream);
+  }
+
+  /// Where [provider], one of Gemini's API, takes a request for [model] as
+  /// its base URL says.
+  static Uri? geminiEndpointByBase(
+    ModelProvider provider, {
+    required String model,
+    bool stream = true,
+  }) {
+    final target = geminiModelPath(model);
+    if (target.isEmpty) return null;
+    return _geminiMethodUri(
+      geminiBase(provider.baseUrl),
+      target,
+      stream: stream,
+    );
+  }
+
+  static Uri? _geminiMethodUri(
+    String? base,
+    String target, {
+    required bool stream,
+  }) {
+    if (base == null) return null;
+    final uri = Uri.parse(base);
+    final method = stream ? 'streamGenerateContent' : 'generateContent';
+    final path =
+        '${uri.path.replaceFirst(RegExp(r'/+$'), '')}/models/$target:$method';
+    final query = <String, String>{
+      ...uri.queryParameters,
+      if (stream) 'alt': 'sse',
+    };
+    final queryPart = query.isEmpty
+        ? ''
+        : '?${Uri(queryParameters: query).query}';
+    // Built as text so already-encoded segments in [target] are not encoded
+    // a second time.
+    return Uri.tryParse('${uri.origin}$path$queryPart');
+  }
 
   /// Where [provider], one of Anthropic's API, takes a conversation (its
   /// tokens counted at `/count_tokens` under it): its own endpoint
@@ -177,19 +328,68 @@ abstract final class UpstreamUrls {
         null => null,
       };
 
-  /// Where a conversation goes to [provider], its protocol Anthropic's or
-  /// OpenAI's.
-  static Uri? endpoint(ModelProvider provider) =>
-      provider.protocol == ProviderProtocol.anthropic
-      ? messages(provider)
-      : conversation(provider);
+  /// Where a conversation goes to [provider], its protocol Anthropic's,
+  /// OpenAI's or Gemini's.
+  static Uri? endpoint(ModelProvider provider, {String? model}) =>
+      switch (provider.protocol) {
+        ProviderProtocol.anthropic => messages(provider),
+        ProviderProtocol.gemini =>
+          model != null && model.trim().isNotEmpty
+              ? geminiEndpoint(provider, model: model)
+              : null,
+        _ => conversation(provider),
+      };
 
   /// Where a conversation goes as [provider]'s base URL says, its protocol
-  /// Anthropic's or OpenAI's: what its own endpoint stands in for.
-  static Uri? endpointByBase(ModelProvider provider) =>
-      provider.protocol == ProviderProtocol.anthropic
-      ? messagesByBase(provider)
-      : conversationByBase(provider);
+  /// Anthropic's, OpenAI's or Gemini's: what its own endpoint stands in for.
+  static Uri? endpointByBase(ModelProvider provider, {String? model}) =>
+      switch (provider.protocol) {
+        ProviderProtocol.anthropic => messagesByBase(provider),
+        ProviderProtocol.gemini =>
+          model != null && model.trim().isNotEmpty
+              ? geminiEndpointByBase(provider, model: model)
+              : null,
+        _ => conversationByBase(provider),
+      };
+
+  /// The grey placeholder an Endpoint URL field shows for [provider], using
+  /// [model] when known (else `{model}` for Gemini's per-model path).
+  static String endpointPlaceholder(
+    ModelProvider provider, {
+    String? model,
+    bool byBase = false,
+  }) {
+    if (provider.protocol != ProviderProtocol.gemini) {
+      return '${(byBase ? endpointByBase(provider) : endpoint(provider)) ?? ''}';
+    }
+    final target = model == null ? '' : geminiModelPath(model);
+    if (target.isNotEmpty) {
+      final uri = byBase
+          ? geminiEndpointByBase(provider, model: model!)
+          : geminiEndpoint(provider, model: model!);
+      return '${uri ?? ''}';
+    }
+    if (!byBase && provider.endpointUrl != null) {
+      final raw = provider.endpointUrl!.trim();
+      if (raw.contains('{model}')) return raw;
+      final parsed = parse(raw);
+      if (parsed != null && _geminiMethod.hasMatch(parsed.path)) {
+        return '$parsed';
+      }
+      final base = geminiBase(raw);
+      return base == null ? '' : _geminiPlaceholder(base);
+    }
+    final base = geminiBase(provider.baseUrl);
+    return base == null ? '' : _geminiPlaceholder(base);
+  }
+
+  static String _geminiPlaceholder(String base) {
+    final uri = Uri.parse(base);
+    final path =
+        '${uri.path.replaceFirst(RegExp(r'/+$'), '')}/models/{model}:streamGenerateContent';
+    final query = <String, String>{...uri.queryParameters, 'alt': 'sse'};
+    return '${uri.origin}$path?${Uri(queryParameters: query).query}';
+  }
 }
 
 /// Whether [provider]'s key goes as `x-api-key`: asked for, or left to
@@ -211,13 +411,20 @@ bool sendsApiKeyHeader(ModelProvider provider) =>
 /// version it is, it leaves to us.
 const claudeCodeUserAgent = 'claude-cli/2.0.1 (external, cli)';
 
+/// BaoCode's own user agent, for magpie: there Claude Code's is answered
+/// as Claude Code's model discovery, by ids made to pass its filter
+/// (`anthropic/magpie-<number>`, [Magpie.alias]); its key names the app.
+const baoCodeUserAgent = 'BaoCode/$appVersionString';
+
 /// The headers [provider] is asked with, [key] in them.
 Map<String, String> upstreamHeaders(ModelProvider provider, String? key) => {
-  'user-agent': claudeCodeUserAgent,
+  'user-agent': provider.followsMagpie ? baoCodeUserAgent : claudeCodeUserAgent,
   if (provider.protocol == ProviderProtocol.anthropic)
     'anthropic-version': '2023-06-01',
   if (key != null && key.isNotEmpty)
-    if (sendsApiKeyHeader(provider))
+    if (provider.protocol == ProviderProtocol.gemini)
+      'x-goog-api-key': key
+    else if (sendsApiKeyHeader(provider))
       'x-api-key': key
     else
       'authorization': 'Bearer $key',
@@ -230,8 +437,8 @@ Map<String, String> upstreamHeaders(ModelProvider provider, String? key) => {
 /// from here and no auth header is overwritten, and only whitelisted
 /// variables are replaced ([substituteVariables]).
 ///
-/// OpenCode's gateway is told the conversation too ([openCodeSession]),
-/// unless the user's own headers already name it.
+/// OpenCode Go is told the conversation too ([openCodeSession]), unless
+/// the user's own headers already name it.
 Map<String, String> customUpstreamHeaders(
   ModelProvider provider, {
   String? session,
@@ -245,17 +452,33 @@ Map<String, String> customUpstreamHeaders(
     ).entries)
       key: substituteVariables(value, request, session: session, model: model),
   };
-  if (isOpenCode(provider) &&
+  if (isOpenCodeGo(provider) &&
       !custom.keys.any((name) => name.toLowerCase() == openCodeSessionHeader)) {
     custom[openCodeSessionHeader] = openCodeSession(session);
   }
   return custom;
 }
 
-/// OpenCode's session header: one stable id a conversation, by which its
-/// gateway (Zen, Go, Console) sends a conversation's requests where its
-/// prompt is cached. Go refuses a request without it.
+/// OpenCode's session header: one stable id a conversation. Go refuses a
+/// request without it; the rest of its gateway, told a session (this or
+/// another: [openCodeUntold]), sends the request to a backend that refuses
+/// the cache's marks (`cache_control`), and caches the prompt well enough
+/// without.
 const openCodeSessionHeader = 'x-opencode-session';
+
+/// The headers that name a session, Claude Code's among them: not passed
+/// on to OpenCode (Go is told its own by [customUpstreamHeaders]).
+const openCodeUntold = {
+  'x-claude-code-session-id',
+  'x-session-id',
+  'x-session-affinity',
+  openCodeSessionHeader,
+};
+
+/// Whether [provider] is OpenCode Go (`opencode.ai/zen/go`).
+bool isOpenCodeGo(ModelProvider provider) =>
+    isOpenCode(provider) &&
+    (Uri.tryParse(provider.baseUrl)?.pathSegments.contains('go') ?? false);
 
 /// Whether [provider] is OpenCode's gateway (`opencode.ai/zen`,
 /// `opencode.ai/inference`, with Go's under them).
@@ -280,7 +503,10 @@ String openCodeSession(String? session) {
 
 /// The models in a `/v1/models` answer: OpenAI's `data` (or a bare list),
 /// Anthropic's `data` with `display_name`; a context window where the
-/// upstream says (OpenRouter's `context_length`, and others').
+/// upstream says (OpenRouter's `context_length`, and others'). magpie's
+/// gateway says more: a name with its provider's (`magpie_label`), the
+/// efforts (`reasoning_levels`), whether it reads images and what it
+/// makes (`modalities`, `kind`).
 List<RemoteModel> parseModelList(Object? json) {
   final list = switch (json) {
     {'data': final List data} => data,
@@ -292,12 +518,25 @@ List<RemoteModel> parseModelList(Object? json) {
   final seen = <String>{};
   for (final item in list) {
     if (item is! Map) continue;
-    final id = switch (item['id'] ?? item['name']) {
-      final String id when id.trim().isNotEmpty => id.trim(),
+    // Gemini's `/models` lists embedding and other non-chat models beside
+    // `generateContent` ones: keep only those that answer it when the list
+    // declares methods.
+    if (item['supportedGenerationMethods'] case final List methods
+        when methods.isNotEmpty && !methods.contains('generateContent')) {
+      continue;
+    }
+    final rawId = item['id'];
+    final id = switch (rawId ?? item['name']) {
+      final String id when id.trim().isNotEmpty =>
+        rawId == null && id.trim().startsWith('models/')
+            ? id.trim().substring('models/'.length)
+            : id.trim(),
       _ => null,
     };
-    if (id == null || !seen.add(id)) continue;
-    final label = switch (item['display_name'] ?? item['displayName']) {
+    if (id == null || id.isEmpty || !seen.add(id)) continue;
+    final label = switch (item['magpie_label'] ??
+        item['display_name'] ??
+        item['displayName']) {
       final String label when label.trim().isNotEmpty && label != id =>
         label.trim(),
       _ => null,
@@ -309,6 +548,7 @@ List<RemoteModel> parseModelList(Object? json) {
       'max_input_tokens',
       'max_context_length',
       'max_model_len',
+      'inputTokenLimit',
     ]) {
       if (item[key] case final num tokens when tokens > 0) {
         window = tokens.toInt();
@@ -322,21 +562,41 @@ List<RemoteModel> parseModelList(Object? json) {
       }
     }
     models.add(
-      RemoteModel(id, label: label, contextWindow: window, kind: _kindOf(item)),
+      RemoteModel(
+        id,
+        label: label,
+        contextWindow: window,
+        efforts: switch (item['reasoning_levels']) {
+          final List levels when levels.isNotEmpty => [
+            for (final level in levels)
+              if (level is String && level.trim().isNotEmpty) level.trim(),
+          ],
+          _ => null,
+        },
+        images: switch (item['modalities']) {
+          {'input': final List inputs} => inputs.any(
+            (input) => input is String && input.startsWith('image'),
+          ),
+          _ => null,
+        },
+        kind: _kindOf(item),
+      ),
     );
   }
   return models;
 }
 
-/// What a listed model is for, where its entry says: what it answers with
-/// (OpenRouter's `architecture.output_modalities`, others'
-/// `output_modalities`), or its type (SiliconFlow's `image`,
-/// `text-to-image`). Null when it does not say.
+/// What a listed model is for, where its entry says: magpie's `kind`, what
+/// it answers with (OpenRouter's `architecture.output_modalities`, others'
+/// `output_modalities`, magpie's `modalities.output`), or its type
+/// (SiliconFlow's `image`, `text-to-image`). Null when it does not say.
 ModelKind? _kindOf(Map item) {
+  if (item['kind'] == 'image') return ModelKind.image;
   final outputs = switch (item['architecture']) {
     {'output_modalities': final List outputs} => outputs,
-    _ => switch (item['output_modalities']) {
-      final List outputs => outputs,
+    _ => switch ((item['output_modalities'], item['modalities'])) {
+      (final List outputs, _) => outputs,
+      (_, {'output': final List outputs}) => outputs,
       _ => null,
     },
   };
@@ -362,15 +622,30 @@ ModelKind? _kindOf(Map item) {
 /// unless in [enable]; known ones kept as the user set them (on if in
 /// [enable]); those no longer listed marked [ProviderModel.missing] (kept;
 /// added by hand, left alone).
+///
+/// With [follow] (an upstream that follows an app, magpie), known ones take
+/// what the list says of them, its names, window, efforts and kind over
+/// what was there: whether they are on stays the user's.
 List<ProviderModel> mergeModelList(
   List<ProviderModel> models,
   List<RemoteModel> listed, {
   Set<String> enable = const {},
+  bool follow = false,
 }) {
   final byId = {for (final model in listed) model.id: model};
   final merged = <ProviderModel>[
     for (final model in models)
-      if (byId[model.id] case final remote?)
+      if (byId[model.id] case final remote? when follow)
+        model.copyWith(
+          missing: false,
+          label: () => remote.label,
+          contextWindow: () => remote.contextWindow,
+          efforts: () => remote.efforts,
+          images: remote.images ?? true,
+          kind: () => _listedKind(remote),
+          enabled: enable.contains(model.id) ? true : null,
+        )
+      else if (byId[model.id] case final remote?)
         model.copyWith(
           missing: false,
           contextWindow: model.contextWindow == null
@@ -443,6 +718,8 @@ String upstreamErrorMessage(int status, String body) {
     decoded = null;
   }
   final message = switch (decoded) {
+    [{'error': {'message': final String message}}, ...] => message,
+    [{'error': final String message}, ...] => message,
     {'error': {'message': final String message}} => message,
     {'error': final String message} => message,
     {'message': final String message} => message,

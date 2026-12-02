@@ -152,7 +152,7 @@ listedChannel.then((channel) => {
     return el;
   };
   if (name) {
-    for (const el of document.querySelectorAll('.top .brand')) el.replaceChildren(...side(logo, name).childNodes);
+    for (const el of document.querySelectorAll('header .brand')) el.replaceChildren(...side(logo, name).childNodes);
     for (const el of document.querySelectorAll('[data-channel-title]')) {
       el.replaceChildren(side(logo, name), ' ', span('channel-x', '×'), ' ', side('/icon.png', 'BaoCode'));
     }
@@ -160,18 +160,86 @@ listedChannel.then((channel) => {
   if (subtitle) for (const el of document.querySelectorAll('[data-channel-subtitle]')) el.textContent = subtitle;
 }).finally(() => document.documentElement.classList.remove('channel-pending'));
 
-// Until a screenshot exists, its frame shows the file it is waiting for.
-for (const img of document.querySelectorAll('figure img')) {
-  const missing = () => img.parentElement.classList.add('missing');
-  img.addEventListener('error', missing);
-  if (img.complete && !img.naturalWidth) missing();
+// The reel of what users say: three reels (two on a phone), the cards dealt
+// among them in turn, the middle one running the other way. Each its cards
+// twice, the copy hidden from readers and from Tab, at about 40 px a second
+// however many there are.
+for (const reel of document.querySelectorAll('.reel')) {
+  const rows = matchMedia('(max-width: 640px)').matches ? 2 : 3;
+  const cards = [...reel.children];
+  let last = reel;
+  for (let row = 1; row < rows; row++) {
+    const next = Object.assign(document.createElement('ul'), { className: row % 2 ? 'reel back' : 'reel' });
+    next.append(...cards.filter((_, i) => i % rows === row));
+    last.after(next);
+    last = next;
+  }
+}
+for (const reel of document.querySelectorAll('.reel')) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) break;
+  for (const li of [...reel.children]) {
+    const copy = li.cloneNode(true);
+    copy.setAttribute('aria-hidden', 'true');
+    copy.inert = true;
+    reel.append(copy);
+  }
+  reel.style.setProperty('--reel-time', `${Math.round(reel.scrollWidth / 2 / 40)}s`);
 }
 
-// A block's Copy button: copies its text, and says so for a moment.
+// Saying a word: the dialog under the reel, its words (and where to find
+// whoever wrote them, if given) sent to stats.baocode.dev, then thanks.
+// Escape, Never mind or a click outside closes it; what was typed stays
+// until sent.
+(() => {
+  const dialog = document.querySelector('[data-say]');
+  if (!dialog?.showModal) return;
+  const form = dialog.querySelector('form');
+  const status = dialog.querySelector('[data-say-status]');
+  const send = form.querySelector('[type="submit"]');
+  const label = send.textContent;
+  document.querySelector('[data-say-open]')?.addEventListener('click', () => {
+    dialog.classList.remove('sent');
+    status.textContent = '';
+    dialog.showModal();
+  });
+  for (const button of dialog.querySelectorAll('[data-say-close]')) button.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = form.elements.text.value.trim();
+    if (!text) { form.elements.text.focus(); return; }
+    send.disabled = true;
+    send.textContent = send.dataset.sending;
+    status.textContent = '';
+    try {
+      const res = await fetch('https://stats.baocode.dev/v1/review', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          contact: form.elements.contact.value.trim() || null,
+          lang: document.documentElement.lang.startsWith('zh') ? 'zh' : 'en',
+        }),
+      });
+      if (res.status === 429) throw Object.assign(new Error(), { busy: true });
+      if (!res.ok) throw new Error();
+      form.reset();
+      dialog.classList.add('sent');
+    } catch (err) {
+      status.textContent = err.busy ? status.dataset.busy : status.dataset.failed;
+    } finally {
+      send.disabled = false;
+      send.textContent = label;
+    }
+  });
+})();
+
+// A block's Copy button: copies its text (or its data-copy value), and says so for a moment.
 for (const button of document.querySelectorAll('[data-copy]')) {
   const label = button.textContent;
   button.addEventListener('click', async () => {
-    const text = button.parentElement.querySelector('pre').innerText;
+    const text = button.dataset.copy || button.parentElement.querySelector('pre')?.innerText;
+    if (!text) return;
     try { await navigator.clipboard.writeText(text); } catch { return; }
     button.textContent = button.dataset.done;
     clearTimeout(button.reset);
@@ -249,7 +317,7 @@ for (const button of document.querySelectorAll('[data-sound]')) {
 
 // The phone app's, as the desktop's: its own manifest, its own version.
 (async () => {
-  if (!document.querySelector('[data-file="android"], [data-file="ios"]')) return;
+  if (!document.querySelector('[data-file^="android"], [data-file="ios"]')) return;
   try {
     const ctl = new AbortController();
     setTimeout(() => ctl.abort(), 4000);
@@ -304,6 +372,7 @@ function showDownloads(downloads, v) {
     for (const el of document.querySelectorAll(`[data-size="${os}"]`)) {
       el.textContent = `≈ ${Math.round(file.size / 1e6)} MB`;
     }
+    showHash(os, file.sha256);
   }
   // Whoever came through a channel listed with its account site gets the
   // channel build, where the manifest has one: anyone else could not use
@@ -313,8 +382,19 @@ function showDownloads(downloads, v) {
     for (const [os, file] of Object.entries(downloads || {})) {
       if (!file.channel?.url) continue;
       for (const a of document.querySelectorAll(`[data-file="${os}"]`)) a.href = file.channel.url;
+      showHash(os, file.channel.sha256);
     }
   });
+}
+
+// A download's SHA-256, to check it by (the Windows installers': download
+// page). Its paragraph is shown once one is in.
+function showHash(os, sha256) {
+  if (typeof sha256 !== 'string') return;
+  for (const el of document.querySelectorAll(`[data-sha256="${os}"]`)) {
+    el.textContent = sha256;
+    el.closest('[data-hashes]')?.removeAttribute('hidden');
+  }
 }
 
 // The background grid: tilted, zooming in for ever. Each level of lines is
@@ -323,6 +403,7 @@ function showDownloads(downloads, v) {
 // depends only on its spacing on screen: fine ones fade in from nothing.
 (() => {
   const canvas = document.querySelector('canvas.grid');
+  if (!canvas) return;
   const ctx = canvas.getContext('2d');
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const ANGLE = -14 * Math.PI / 180;   // the tilt

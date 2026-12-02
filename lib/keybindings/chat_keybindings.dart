@@ -47,6 +47,16 @@ import 'default_keybindings.dart' show CommandInfo;
 
 import 'package:bao_editor/monaco/flutter/keybinding_entry.dart';
 
+enum ComposerSendShortcut {
+  enter,
+  ctrlEnter;
+
+  static const settingKey = 'chat.composer.sendShortcut';
+
+  static ComposerSendShortcut fromSetting(Object? value) =>
+      value == ctrlEnter.name ? ctrlEnter : enter;
+}
+
 /// The chat's command ids.
 abstract final class ChatCommandIds {
   // The window's: its agents and panes.
@@ -205,6 +215,12 @@ abstract final class ChatContextKeys {
   /// The focus is in the chat window's side panel (as upstream's
   /// `auxiliaryBarFocus` is in the secondary side bar).
   static const sidePanelFocus = 'sidePanelFocus';
+
+  /// Close Pane has nothing to close: the panes are the one shown — or
+  /// this is an agent's window, its agent out of the panes. Close Pane's
+  /// keys close the window instead, as Close Editor's do with no editor
+  /// open.
+  static const singlePane = 'chatSinglePane';
 }
 
 /// The chat's commands, for the catalog.
@@ -276,6 +292,11 @@ final List<CommandInfo> chatExtraCommands = [
 // chat's in any chat, the IDE's too.
 const _window = 'chatMode';
 const _sidePanel = '$_window && ${ChatContextKeys.sidePanelFocus}';
+
+/// Close Pane's keys, where there is a pane to close. Where the panes are
+/// the one shown — or this is an agent's window, its agent out of the
+/// panes — they close the window instead (see window_keybindings.dart).
+const _paneOfSeveral = '$_window && !${ChatContextKeys.singlePane}';
 const _input = ChatContextKeys.inChatInput;
 const _suggest =
     '${ChatContextKeys.suggestWidgetVisible} && ${ChatContextKeys.inChatInput}';
@@ -298,6 +319,13 @@ const _paneArrows =
 const _tool =
     '${ChatContextKeys.hasToolConfirmation} && !textInputFocus || '
     '${ChatContextKeys.hasToolConfirmation} && $_input';
+
+/// The default Send binding omitted when only Ctrl+Enter / Cmd+Enter sends.
+const chatSubmitEnter = KeybindingEntry(
+  key: 'enter',
+  command: ChatCommandIds.submit,
+  when: _input,
+);
 
 /// Their default keybindings, as keybindings.json writes them: of a
 /// command's, the last is the one shown.
@@ -334,13 +362,13 @@ final List<KeybindingEntry> chatExtraKeybindings = [
     win: 'ctrl+f4',
     linux: 'ctrl+f4',
     command: ChatCommandIds.closePane,
-    when: _window,
+    when: _paneOfSeveral,
   ),
   const KeybindingEntry(
     key: 'ctrl+w',
     mac: 'cmd+w',
     command: ChatCommandIds.closePane,
-    when: _window,
+    when: _paneOfSeveral,
   ),
   // From the side panel, as Close Editor: its tab in front, not the pane.
   const KeybindingEntry(
@@ -503,14 +531,6 @@ final List<KeybindingEntry> chatExtraKeybindings = [
     when: _input,
   ),
   const KeybindingEntry(
-    key: 'escape',
-    command: ChatCommandIds.cancel,
-    when:
-        '$_input && ${ChatContextKeys.requestInProgress} && '
-        '!${ChatContextKeys.currentlyEditing} && '
-        '!${ChatContextKeys.suggestWidgetVisible}',
-  ),
-  const KeybindingEntry(
     key: 'ctrl+escape',
     mac: 'cmd+escape',
     win: 'alt+backspace',
@@ -562,10 +582,13 @@ final List<KeybindingEntry> chatExtraKeybindings = [
   ),
   // Its input's.
   const KeybindingEntry(
-    key: 'enter',
+    key: 'ctrl+enter',
+    mac: 'cmd+enter',
     command: ChatCommandIds.submit,
-    when: _input,
+    // Approving a pending tool request takes precedence over sending a draft.
+    when: '$_input && !${ChatContextKeys.hasToolConfirmation}',
   ),
+  chatSubmitEnter,
   const KeybindingEntry(
     key: 'escape',
     command: ChatCommandIds.cancelEdit,
@@ -734,4 +757,5 @@ const Set<String> chatContextKeys = {
   ChatContextKeys.asideVisible,
   ChatContextKeys.inInteraction,
   ChatContextKeys.sidePanelFocus,
+  ChatContextKeys.singlePane,
 };

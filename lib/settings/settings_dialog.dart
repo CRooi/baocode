@@ -29,6 +29,7 @@ enum SettingsSection {
   general,
   appearance,
   models,
+  builtinCore,
   usage,
   network,
   ssh,
@@ -51,6 +52,7 @@ enum SettingsCategory {
     SettingsSection.general,
     SettingsSection.appearance,
     SettingsSection.models,
+    SettingsSection.builtinCore,
     SettingsSection.usage,
     SettingsSection.network,
     SettingsSection.ssh,
@@ -259,6 +261,7 @@ class SettingsDialogState extends State<SettingsDialog> {
     SettingsSection.appearance => Codicons.symbolColor,
     SettingsSection.models =>
       ChannelSetup.channelBuild ? Codicons.person : Codicons.sparkle,
+    SettingsSection.builtinCore => Codicons.chip,
     SettingsSection.usage => Codicons.graph,
     SettingsSection.network => Codicons.radioTower,
     SettingsSection.ssh => Codicons.remote,
@@ -292,6 +295,7 @@ class SettingsDialogState extends State<SettingsDialog> {
         ChannelSetup.channelBuild
             ? l10n.channelAccountTitle
             : l10n.settingsSectionModels,
+      SettingsSection.builtinCore => l10n.settingsSectionBuiltinCore,
       SettingsSection.usage => l10n.settingsSectionUsage,
       SettingsSection.network => l10n.settingsSectionNetwork,
       SettingsSection.ssh => l10n.settingsSectionSsh,
@@ -312,7 +316,9 @@ class SettingsDialogState extends State<SettingsDialog> {
   /// Words a section is also found by in the search, beyond its name.
   static String keywords(BuildContext context, SettingsSection section) =>
       switch (section) {
+        SettingsSection.general => context.l10n.settingsGeneralKeywords,
         SettingsSection.appearance => context.l10n.settingsAppearanceKeywords,
+        SettingsSection.builtinCore => context.l10n.settingsBuiltinCoreKeywords,
         SettingsSection.usage => context.l10n.ustatKeywords,
         SettingsSection.network => context.l10n.settingsNetworkKeywords,
         SettingsSection.ssh => context.l10n.settingsSshKeywords,

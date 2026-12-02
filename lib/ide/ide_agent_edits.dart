@@ -595,6 +595,7 @@ class IdeAgentDiff {
       colors,
       style,
       textScaler,
+      controller.tabSize,
     );
     if (_parts case final parts? when key == _key) return parts;
     _key = key;
@@ -607,6 +608,7 @@ class IdeAgentDiff {
       // Whole lines, as the conversation's diffs are: the characters'
       // marks over them are too busy in the text being edited.
       highlight: DiffHighlight.lines,
+      tabSize: controller.tabSize,
     );
   }
 
@@ -870,14 +872,25 @@ class IdeAgentEditActions extends StatelessWidget {
         context,
         anchor: box.localToGlobal(Offset.zero) & box.size,
         alignRight: true,
-        entries: [
-          IdeMenuAction(l10n.stripKeepAll, onSelected: session.keepAllChanges),
-          IdeMenuAction(
-            l10n.stripUndoAll,
-            enabled: undoAll != null,
-            onSelected: undoAll,
-          ),
-        ],
+        entries: ideMenuGroups([
+          [
+            IdeMenuAction(
+              l10n.stripKeepAll,
+              onSelected: session.keepAllChanges,
+            ),
+            IdeMenuAction(
+              l10n.stripUndoAll,
+              enabled: undoAll != null,
+              onSelected: undoAll,
+            ),
+          ],
+          [
+            IdeMenuAction(
+              l10n.stripAlwaysAccept,
+              onSelected: session.keepAllChangesPermanently,
+            ),
+          ],
+        ]),
       ),
     );
   }

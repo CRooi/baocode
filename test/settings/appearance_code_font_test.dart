@@ -34,7 +34,7 @@ void main() {
   });
 
   Future<_RecordingSettings> pumpPage(WidgetTester tester) async {
-    tester.view.physicalSize = const Size(900, 2800);
+    tester.view.physicalSize = const Size(900, 3200);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final settings = _RecordingSettings();
@@ -63,9 +63,9 @@ void main() {
       'removed from it', (tester) async {
     final settings = await pumpPage(tester);
     // The color theme's dropdown comes first, then the user messages', the
-    // edits', the reply's scroll, the musings' language, the two loaders',
-    // then the code font's.
-    final dropdown = find.byType(SettingsDropdown).at(7);
+    // edits', the reply's scroll, the musings' language, the minimap's
+    // side, the two loaders', then the code font's.
+    final dropdown = find.byType(SettingsDropdown).at(8);
     Future<void> choose(String label) async {
       await tester.tap(dropdown);
       await tester.pumpAndSettle();
@@ -125,12 +125,12 @@ void main() {
     expect(find.text('Card with changes'), findsOneWidget);
     await choose('Compact');
     expect(EditDetail.current.value, EditDetail.compact);
-    expect(settings.written[EditDetail.settingKey], 'compact');
+    expect(settings.written.containsKey(EditDetail.settingKey), isTrue);
+    expect(settings.written[EditDetail.settingKey], isNull);
 
     await choose('Card with changes');
     expect(EditDetail.current.value, EditDetail.card);
-    expect(settings.written.containsKey(EditDetail.settingKey), isTrue);
-    expect(settings.written[EditDetail.settingKey], isNull);
+    expect(settings.written[EditDetail.settingKey], 'card');
     await leave(tester);
   });
 
@@ -216,9 +216,9 @@ void main() {
     tester,
   ) async {
     final settings = await pumpPage(tester);
-    // After the color theme's, the user messages', the edits' and the
-    // reply's scroll, and the musings' language:
-    // the agent's, then the subagent's.
+    // After the color theme's, the user messages', the edits', the reply's
+    // scroll, the musings' language and the minimap's side: the agent's,
+    // then the subagent's.
     Future<void> choose(int dropdown, String label) async {
       await tester.tap(find.byType(SettingsDropdown).at(dropdown));
       await tester.pumpAndSettle();
@@ -227,7 +227,7 @@ void main() {
     }
 
     expect(find.text('Fill and empty'), findsNWidgets(2));
-    await choose(5, 'Pixel rain');
+    await choose(6, 'Pixel rain');
     expect(PixelLoaderRole.agent.style.value, PixelLoaderStyle.rain);
     expect(PixelLoaderRole.subagent.style.value, PixelLoaderStyle.fill);
     expect(settings.written['chat.agentLoadingStyle'], 'rain');
@@ -251,7 +251,7 @@ void main() {
     expect(settings.written['chat.subagentLoadingSpeed'], isNull);
 
     // The ring keeps its own pace: no slider for it.
-    await choose(5, 'Ring (classic)');
+    await choose(6, 'Ring (classic)');
     expect(settings.written['chat.agentLoadingStyle'], 'circle');
     expect(
       find.byWidgetPredicate(
@@ -261,7 +261,7 @@ void main() {
       ),
       findsNothing,
     );
-    await choose(5, 'Fill and empty');
+    await choose(6, 'Fill and empty');
     expect(settings.written.containsKey('chat.agentLoadingStyle'), isTrue);
     expect(settings.written['chat.agentLoadingStyle'], isNull);
     await leave(tester);

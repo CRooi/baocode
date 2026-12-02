@@ -17,7 +17,16 @@ abstract final class KernelRegistry {
       context,
       // On the project's host: this machine, or a remote one's.
       start: startClaude,
+      readHistory: readClaudeHistory,
       readHistoryPage: readClaudeHistoryPage,
+      readHistoryUntil: (session, {required turns, before, required until}) =>
+          readClaudeHistoryPage(
+            session,
+            turns: turns,
+            before: before,
+            until: until,
+          ),
+      searchEarlierHistory: searchClaudeEarlierHistory,
       readGoal: readClaudeGoal,
       forkSession: forkClaudeSession,
       usageOffBy: () => claudeUsageOffByAt(context.cwd),

@@ -29,13 +29,16 @@ import 'package:baocode/chat/widgets/markdown_view.dart';
 import 'package:baocode/chat/widgets/tool_call_row.dart';
 import 'package:baocode/ide/file_service.dart';
 import 'package:baocode/ide/git/ide_git_commit_panel.dart';
+import 'package:baocode/ide/ide_diff_options.dart';
 import 'package:baocode/ide/git/commit_message.dart';
 import 'package:baocode/ide/git/git_model.dart';
 import 'package:baocode/ide/git/git_repository.dart';
 import 'package:baocode/ide/git/ide_git_log_view.dart';
 import 'package:baocode/ide/ide_code_diff.dart';
+import 'package:baocode/ide/editor_word_wrap.dart';
 import 'package:baocode/ide/ide_code_editor.dart';
 import 'package:baocode/ide/ide_explorer.dart';
+import 'package:baocode/ide/ide_hover.dart';
 import 'package:baocode/ide/ide_list.dart';
 import 'package:baocode/ide/ide_tab_bar.dart';
 import 'package:baocode/ide/terminal/terminal_instance.dart';
@@ -557,6 +560,47 @@ void main() {
     }
 
     await check(const FileOpenRequest('/p/a.dart', diff: true));
+  });
+
+  testWidgets('text only shown wraps as the editors do, toggled in its bar', (
+    tester,
+  ) async {
+    addTearDown(() => EditorWordWrap.on.value = false);
+    final long = List.filled(60, 'word').join(' ');
+    final files = _Files({'/p/paste.txt': 'one\n$long\nthree'});
+    await tester.pumpWidget(
+      _app(
+        FilePreview(
+          request: const FileOpenRequest('/p/paste.txt', readOnly: true),
+          files: files,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final sideways = find.byWidgetPredicate(
+      (widget) =>
+          widget is SingleChildScrollView &&
+          widget.scrollDirection == Axis.horizontal,
+    );
+    expect(sideways, findsOneWidget);
+    final oneLine = tester.getSize(find.text('one')).height;
+    expect(tester.getSize(find.text(long)).height, closeTo(oneLine, 0.1));
+
+    await tester.tap(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is IdeActionButton && widget.icon == Codicons.wordWrap,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(EditorWordWrap.on.value, isTrue);
+    expect(sideways, findsNothing);
+    // The long line on rows of its own, the next under them.
+    expect(tester.getSize(find.text(long)).height, greaterThan(oneLine * 2));
+    expect(
+      tester.getTopLeft(find.text('three')).dy,
+      greaterThanOrEqualTo(tester.getBottomLeft(find.text(long)).dy),
+    );
   });
 
   testWidgets('short preview lines do not create horizontal overflow', (
@@ -1524,7 +1568,7 @@ void main() {
       fake.callsTo('diff').single,
       containsAllInOrder(['HEAD', '--', 'lib/main.dart', 'lib/staged.dart']),
     );
-    expect(panel.scmOf(git).message.text, 'Stage the staged file');
+    expect(panel.scmOf(session, git).message.text, 'Stage the staged file');
 
     await tester.tap(commit);
     await tester.pumpAndSettle();
@@ -1538,17 +1582,69 @@ void main() {
       'lib/main.dart',
       'lib/staged.dart',
     ]);
-    expect(panel.scmOf(git).message.text, isEmpty);
+    expect(panel.scmOf(session, git).message.text, isEmpty);
+  });
+
+  test('each conversation has its own Git log and changes of a repository, '
+      'the favorite branches the same', () {
+    final git = FakeGit('/p').repository();
+    addTearDown(git.dispose);
+    final panel = AgentSidePanel();
+    addTearDown(panel.dispose);
+    final one = Object();
+    final other = Object();
+    final scm = panel.scmOf(one, git);
+    expect(panel.scmOf(one, git), same(scm));
+    expect(panel.scmOf(other, git), isNot(same(scm)));
+    scm.log.selected = 'c1';
+    expect(panel.scmOf(other, git).log.selected, isNull);
+    scm.log.toggleFavorite(git, 'refs/heads/main');
+    expect(
+      panel.scmOf(other, git).log.isFavorite(git, 'refs/heads/main'),
+      isTrue,
+    );
+  });
+
+  testWidgets('under the log, the changes fold to their tabs\' row, and '
+      'unfold from it', (tester) async {
+    // Under it as picked: the panel is wide enough to have them beside.
+    IdeDiffOptions.instance.detailsLayout = IdeGitDetailsLayout.below;
+    addTearDown(IdeDiffOptions.instance.reset);
+    final fake = FakeGit('/p')
+      ..status = '## main\x00 M lib/main.dart\x00'
+      ..log = '';
+    final git = fake.repository();
+    addTearDown(git.dispose);
+    final (:panel, :session, files: _) = await _pumpChat(tester, git: git);
+    panel.showSection(session, SidePanelSection.changes);
+    await tester.pumpAndSettle();
+    final changes = find.byType(IdeGitCommitPanel);
+    final open = tester.getSize(changes).height;
+    expect(find.text('Commit and Push'), findsOneWidget);
+
+    await tester.tap(find.text('Fold'));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(changes).height, IdeGitCommitPanel.foldedHeight);
+    expect(find.text('Commit and Push'), findsNothing);
+    expect(panel.scmOf(session, git).log.detailsFolded, isTrue);
+
+    // Anywhere on the row.
+    await tester.tapAt(tester.getCenter(changes));
+    await tester.pumpAndSettle();
+    expect(find.text('Fold'), findsOneWidget);
+    expect(tester.getSize(changes).height, open);
   });
 
   testWidgets('dragging the panel\'s edge past where it goes over the '
       'conversations keeps the panel, and lets the window go', (tester) async {
     final (:panel, :session, files: _) = await _pumpChat(tester);
-    panel.open(session, const FileOpenRequest('/p/lib/main.dart'));
-    // Too narrow for the panel beside the conversations: over them.
+    await tester.pump(AgentSidePanelArea.overlayDelay);
+    // Too narrow for the panel beside the conversations, and asked for:
+    // over them.
     tester.view.physicalSize = const Size(600, 800);
     await tester.pumpAndSettle();
-    await tester.pump(AgentSidePanelArea.overlayDelay);
+    panel.open(session, const FileOpenRequest('/p/lib/main.dart'));
+    await tester.pumpAndSettle();
     expect(_scrim, findsOneWidget);
     final sash = find.byKey(const ValueKey('side-panel-sash'));
     final drag = await tester.startGesture(tester.getCenter(sash));
@@ -1624,12 +1720,71 @@ void main() {
     await tester.pump(AgentSidePanelArea.overlayDelay * 2);
     expect(_scrim, findsNothing);
 
-    // Short for longer: over them.
+    // Short for longer: out of their way.
     tester.view.physicalSize = const Size(600, 800);
     await tester.pump();
     expect(_scrim, findsNothing);
+    expect(find.byType(AgentSidePanelView), findsOneWidget);
     await tester.pump(AgentSidePanelArea.overlayDelay);
+    await tester.pump();
+    expect(_scrim, findsNothing);
+    expect(find.byType(AgentSidePanelView), findsNothing);
+    expect(panel.gaveWay(), isTrue);
+  });
+
+  // #1150: the window made narrow (beside a browser, say), the conversation
+  // has it all; made wide again, the panel is back.
+  testWidgets('the window made too narrow for it, the panel gives way to the '
+      'conversations, and is back as it widens', (tester) async {
+    final (:panel, :session, files: _) = await _pumpChat(tester);
+    panel.showSection(session, SidePanelSection.changes);
+    await tester.pumpAndSettle();
+    await tester.pump(AgentSidePanelArea.overlayDelay);
+    expect(find.byType(AgentSidePanelView), findsOneWidget);
+
+    tester.view.physicalSize = const Size(600, 800);
+    await tester.pumpAndSettle();
+    expect(_scrim, findsNothing);
+    expect(find.byType(AgentSidePanelView), findsNothing);
+    expect(tester.getSize(find.byType(ChatScreen)).width, 600);
+    // Shown still, as kept; out of the way meanwhile, as its toggles have
+    // it.
+    expect(panel.shown, isTrue);
+    expect(panel.gaveWay(), isTrue);
+
+    tester.view.physicalSize = const Size(1600, 800);
+    await tester.pumpAndSettle();
+    expect(find.byType(AgentSidePanelView), findsOneWidget);
+    expect(_scrim, findsNothing);
+    expect(panel.gaveWay(), isFalse);
+    expect(panel.tabsOf(session).section, SidePanelSection.changes);
+  });
+
+  testWidgets('given way, the panel asked for again is over the '
+      'conversations; closed, it is not back as the window widens', (
+    tester,
+  ) async {
+    final (:panel, session: _, files: _) = await _pumpChat(tester);
+    panel.show();
+    await tester.pumpAndSettle();
+    await tester.pump(AgentSidePanelArea.overlayDelay);
+    tester.view.physicalSize = const Size(600, 800);
+    await tester.pumpAndSettle();
+    expect(panel.gaveWay(), isTrue);
+
+    panel.show();
+    await tester.pumpAndSettle();
     expect(_scrim, findsOneWidget);
+    expect(find.byType(AgentSidePanelView), findsOneWidget);
+    expect(panel.gaveWay(), isFalse);
+
+    await tester.tapAt(const Offset(10, 400));
+    await tester.pumpAndSettle();
+    expect(panel.shown, isFalse);
+    expect(find.byType(AgentSidePanelView), findsNothing);
+    tester.view.physicalSize = const Size(1600, 800);
+    await tester.pumpAndSettle();
+    expect(find.byType(AgentSidePanelView), findsNothing);
   });
 
   testWidgets('shown where the room is short for good, the panel is over '
@@ -2006,6 +2161,51 @@ void main() {
     );
   });
 
+  testWidgets(
+    'the files\' Open in Terminal starts one in the file\'s folder, on '
+    'the terminal page (#1262)',
+    (tester) async {
+      final started = <FakePty>[];
+      final terminals = TerminalService(
+        root: '/p',
+        backend: fakeTerminalBackend(started),
+      );
+      addTearDown(terminals.dispose);
+      final (:panel, :session, files: _) = await _pumpChat(
+        tester,
+        texts: {'/p/a.dart': 'alpha'},
+        terminals: terminals,
+      );
+      panel.showSection(session, SidePanelSection.files);
+      await tester.pumpAndSettle();
+
+      await tester.tapAt(
+        tester.getCenter(
+          find.descendant(
+            of: find.byType(IdeExplorer),
+            matching: find.text('a.dart'),
+          ),
+        ),
+        buttons: kSecondaryMouseButton,
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open in Terminal'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      final shell = terminals.instances.single;
+      expect(started.single.launch!.workingDirectory, '/p');
+      expect(panel.tabsOf(session).section, SidePanelSection.terminal);
+      expect(panel.tabsOf(session).terminal, shell);
+      expect(
+        tester.widget<TerminalView>(find.byType(TerminalView)).instance,
+        shell,
+      );
+    },
+  );
+
   testWidgets('section keys open the right page and the IDE has no rail', (
     tester,
   ) async {
@@ -2252,6 +2452,50 @@ void main() {
     expect(tabs.active, isNull);
     expect(tabs.section, SidePanelSection.files);
     expect(find.text('Select a file to preview it'), findsOneWidget);
+  });
+
+  testWidgets('a file closed and opened again shows where it was left, on '
+      'the next run too; lines asked for show over it', (tester) async {
+    const path = '/p/lib/long.dart';
+    final (:panel, :session, files: _) = await _pumpChat(
+      tester,
+      texts: {path: _lines(400, 'long line')},
+    );
+    final editor = find.descendant(
+      of: find.byType(FilePreview),
+      matching: find.byType(IdeCodeEditor),
+    );
+    int? top() =>
+        tester.state<IdeCodeEditorState>(editor).view?.viewState?.firstLine;
+    Future<void> reopen([FileLineRange? range]) async {
+      panel.close(session, panel.tabsOf(session).active!);
+      await tester.pumpAndSettle();
+      expect(editor, findsNothing);
+      panel.open(session, FileOpenRequest(path, range: range));
+      await tester.pumpAndSettle();
+    }
+
+    panel.open(session, const FileOpenRequest(path));
+    await tester.pumpAndSettle();
+    expect(top(), 1);
+    tester.binding.handlePointerEvent(
+      PointerScrollEvent(
+        position: tester.getCenter(editor),
+        scrollDelta: const Offset(0, 3000),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final scrolled = top()!;
+    expect(scrolled, greaterThan(50));
+
+    await reopen();
+    expect(top(), scrolled);
+    final next = AgentSidePanel(state: panel.toJson());
+    addTearDown(next.dispose);
+    expect(next.viewStateOf(path).editor?.firstLine, scrolled);
+
+    await reopen(const FileLineRange(5));
+    expect(top(), lessThan(5));
   });
 
   testWidgets('a link to a file in the project opens it in the side panel, '

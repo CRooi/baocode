@@ -9,6 +9,7 @@ import '../ide/file_service_io.dart';
 import '../kernel/claude_code/claude_sdk_tools.dart';
 import '../kernel/kernel_types.dart';
 import '../l10n/app_localizations.dart';
+import '../platform/shell_command_io.dart' show windowsPowerShell;
 import 'port_forwards.dart';
 import 'remote_host_settings.dart';
 import 'remote_location.dart';
@@ -16,8 +17,8 @@ import 'remote_services.dart';
 import 'ssh_host.dart';
 
 /// The tools an agent on an SSH host has for the user's own computer, this
-/// machine: running a command here (`local_run`, asking the user each
-/// time), copying files here and there (`local_push`, `local_pull`) and
+/// machine: running a command here (`local_run`, the user asked first
+/// unless their approvals are full access), copying files here and there (`local_push`, `local_pull`) and
 /// forwarding ports either way (`port_forward`), over the host's
 /// connection. Only an agent of an SSH project is offered them, and only
 /// while the user lets that host act on this machine
@@ -54,6 +55,13 @@ abstract final class LocalTools {
       : Platform.isWindows
       ? 'Windows'
       : 'Linux';
+
+  /// A file of this machine, as the instructions' example of a link.
+  static String get _exampleHere => Platform.isWindows
+      ? r'C:/Users/me/Downloads/report.pdf'
+      : Platform.isMacOS
+      ? '/Users/me/Downloads/report.pdf'
+      : '/home/me/Downloads/report.pdf';
 
   static String _hostSystem(String host) =>
       switch (SshHosts.instance[host].hello?.platform.os) {
@@ -93,8 +101,8 @@ abstract final class LocalTools {
     return 'You work on $name (${_hostSystem(host)}) over SSH: your files, '
         'commands and tools are all there. The user sits at their own '
         'computer ($thisSystem), not on $name. To act on their computer '
-        'use these tools: $run runs a command on it (the user approves '
-        'each one; ${Platform.isWindows ? 'PowerShell' : 'their shell'}), '
+        'use these tools: $run runs a command on it (the user may be asked '
+        'to approve it; ${Platform.isWindows ? 'PowerShell' : 'their shell'}), '
         '$push copies a file or folder from it to $name, $pull copies one '
         'from $name to it (their Downloads folder unless you say where), '
         'and $forward forwards a port either way: a server you run on '
@@ -102,7 +110,12 @@ abstract final class LocalTools {
         'reached from $name. A server you start on $name that prints its '
         'http://localhost:<port> address is forwarded to their computer on '
         'its own. Where ADB_SERVER_SOCKET is set on $name, adb there uses '
-        'the phones plugged into their computer.';
+        'the phones plugged into their computer. Linking to files: one on '
+        '$name by its absolute path there; one on their computer (one '
+        '$pull copied there, or $run showed) as local:'
+        '<its absolute path there>, e.g. '
+        '[report.pdf](local:$_exampleHere), never '
+        'by its path alone: that would be a file of $name\'s.';
   }
 
   static bool _offered(String cwd) => hostOffered(cwd) != null;
@@ -123,7 +136,7 @@ abstract final class LocalTools {
         'Runs a shell command on the user\'s own computer ($thisSystem), '
         'not on the SSH host you work on: '
         '${Platform.isWindows ? 'in Windows PowerShell' : 'in their login shell'}. '
-        'The user is asked to approve each command. Returns its exit code '
+        'The user may be asked to approve it first. Returns its exit code '
         'and output (stdout, then stderr; the end of it where long).',
     inputSchema: const {
       'type': 'object',
@@ -230,7 +243,7 @@ abstract final class LocalTools {
     final Process process;
     if (Platform.isWindows) {
       process = await Process.start(
-        'powershell.exe',
+        windowsPowerShell,
         [
           '-NoProfile',
           '-NonInteractive',

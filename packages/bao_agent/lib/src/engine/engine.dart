@@ -14,6 +14,8 @@ import '../hooks/hooks.dart';
 import '../prompts/system_prompt.dart';
 import '../prompts/task_prompts.dart';
 import '../tools/file_state.dart';
+import '../tools/pdf_info.dart';
+import '../tools/read_tool.dart';
 import '../tools/skill_tool.dart';
 import '../util/cancel.dart';
 import '../util/ids.dart';
@@ -151,7 +153,8 @@ class _Queued {
   final String uuid;
 
   /// `next`: taken up within the turn running, between its tool calls;
-  /// `later` (and anything else): once it ends.
+  /// `now`: the turn running stopped for it; `later` (and anything else):
+  /// once it ends.
   final String priority;
 
   /// Written by the agent itself (a background task's notice), not sent.
@@ -332,7 +335,10 @@ class AgentEngine {
     if (_closed) return;
     switch (message['type']) {
       case 'user':
-        _enqueue(_Queued(message));
+        final queued = _Queued(message);
+        _enqueue(queued);
+        // To be taken up at once: the turn running stops for it.
+        if (queued.priority == 'now') _interrupt();
       case 'control_request':
         final id = asString(message['request_id']);
         if (id == null) return;
@@ -407,6 +413,9 @@ class AgentEngine {
   Future<Map<String, Object?>> _answer(Map<String, Object?> request) async {
     final subtype = asString(request['subtype']);
     if (subtype == 'interrupt') {
+      if (request['send_now'] == true && request['cancel_queued'] != true) {
+        return {'send_now': _sendNow(asText(request['message_uuid']))};
+      }
       _interrupt();
       return const {};
     }
@@ -672,7 +681,7 @@ class AgentEngine {
       'fast_mode_state': 'off',
       'fast_mode_disabled_reason': 'unsupported',
       'session_state': _turn == null ? 'idle' : 'running',
-      'capabilities': const ['ui_surface_v1'],
+      'capabilities': const ['interrupt_send_now_v1', 'ui_surface_v1'],
     };
   }
 
@@ -691,6 +700,7 @@ class AgentEngine {
   /// What the main agent is told besides the conversation.
   AgentPrompt _mainPrompt(ToolSet tools) => session.context.main(
     own: options.systemPrompt,
+    core: options.coreSystemPrompt,
     appended: [?options.appendSystemPrompt, ?_appendedByHost],
     notes: [
       if (_startContext case final start?)
@@ -819,7 +829,11 @@ class AgentEngine {
         for (final plugin in session.plugins)
           {'name': plugin.name, 'path': plugin.root},
       ],
-      'capabilities': const ['msg_lifecycle_v1', 'ui_surface_v1'],
+      'capabilities': const [
+        'msg_lifecycle_v1',
+        'interrupt_send_now_v1',
+        'ui_surface_v1',
+      ],
       'analytics_disabled': true,
       'product_feedback_disabled': true,
       if (session.autoMemoryDir case final dir?)
@@ -838,7 +852,6 @@ class AgentEngine {
       await _mcpReady?.timeout(const Duration(seconds: 5), onTimeout: () {});
       _emitInit();
       for (final queued in batch) {
-        if (queued.own) continue;
         session.emit({
           ...queued.message,
           'type': 'user',
@@ -846,6 +859,7 @@ class AgentEngine {
           'parent_tool_use_id': null,
           'isReplay': true,
         });
+        if (queued.own) continue;
         session.emit({
           'type': 'command_lifecycle',
           'command_uuid': queued.uuid,
@@ -1039,6 +1053,18 @@ class AgentEngine {
     _cancelHostRequests();
   }
 
+  /// Send now pressed on a message waiting ([uuid]'s, else any of the
+  /// user's): the turn running stopped for it, to be taken up next. Not a
+  /// stop: the tasks in the background go on, as they do past any turn.
+  String _sendNow(String? uuid) {
+    final waiting = _queue.any(
+      (queued) => !queued.own && (uuid == null || queued.uuid == uuid),
+    );
+    if (_turn == null || !waiting) return 'nothing_waiting';
+    _interrupt();
+    return 'stopped';
+  }
+
   // --- Mentions ---------------------------------------------------------------------
 
   /// The files and folders `@`-mentioned in [text], read for the model.
@@ -1092,9 +1118,27 @@ class AgentEngine {
         '(`ls ${_quote(path)}`):\n${entries.map((e) => '- $e').join('\n')}';
   }
 
+  /// A PDF the user mentioned: how to read it, by its pages where it has
+  /// many.
+  String _pdfMention(File file) {
+    final pages = pdfPageCount(file.readAsBytesSync(), path: file.path);
+    if (pages != null && pages <= ReadTool.pdfPagesWhole) {
+      return 'The user mentioned the PDF ${file.path} ($pages pages): read '
+          'it with the Read tool.';
+    }
+    return 'The user mentioned the PDF ${file.path}'
+        '${pages == null ? '' : ' ($pages pages)'}. This PDF is too large to '
+        'read all at once. You MUST use the Read tool with the pages '
+        'parameter to read specific page ranges (e.g., pages: "1-5"). Do NOT '
+        'call Read without the pages parameter or it will fail. Start by '
+        'reading the first few pages to understand the structure, then read '
+        'more as needed. Maximum ${ReadTool.pdfPagesAtOnce} pages per request.';
+  }
+
   String? _fileMention(String path, int? from, int? to) {
     try {
       final file = File(path);
+      if (p.extension(path).toLowerCase() == '.pdf') return _pdfMention(file);
       if (file.lengthSync() > 256 * 1024) {
         return 'The user mentioned $path. It is too large to include: read it '
             'with the Read tool (offset and limit) as needed.';
@@ -1111,6 +1155,7 @@ class AgentEngine {
         modified: file.lastModifiedSync(),
         offset: from == null ? null : start,
         limit: from == null && end == all.length ? null : end - start + 1,
+        shownBy: ReadTool.mentioned,
       );
       final input = {
         'file_path': path,
@@ -1975,6 +2020,7 @@ class AgentEngine {
     // Kept as the conversation's branch from here: the next message
     // follows the one before the target.
     session.lastUsage = null;
+    session.mainRun.readFiles.forgetShown();
     return {'rewound': true};
   }
 

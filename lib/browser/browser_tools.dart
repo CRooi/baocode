@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' show sqrt;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -10,6 +11,7 @@ import 'package:flutter/painting.dart';
 import 'package:path/path.dart' as p;
 
 import '../chat/chat_models.dart' show ToolKind;
+import '../images/jpeg_images.dart';
 import '../kernel/claude_code/claude_sdk_tools.dart';
 import '../platform/data_dir.dart';
 import 'browser_analysis.dart';
@@ -148,10 +150,10 @@ abstract final class BrowserTools {
   }
 
   static Future<void> _watch(int tabId) async {
-    final browsers = BrowserBridge.instance.browsers;
-    if (browsers.isEmpty) return;
+    final browser = BrowserBridge.instance.active;
+    if (browser == null) return;
     try {
-      await BrowserRecords.instance.watch(BrowserTab(browsers.first, tabId));
+      await BrowserRecords.instance.watch(BrowserTab(browser, tabId));
     } on Object {
       // Not shared, or gone: the tool says so.
     }
@@ -218,11 +220,11 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
         final browser = _browser();
         final tabs = await browser.request('tabs.list') as List? ?? const [];
         if (tabs.isEmpty) {
-          return 'No tab is shared with BaoCode in ${browser.browser}. '
+          return 'No tab is shared with BaoCode in ${browser.displayName}. '
               'Open one with browser_open.';
         }
         return [
-          '${browser.browser}:',
+          '${browser.displayName}:',
           for (final tab in tabs.cast<Map>()) _describeTab(tab),
         ].join('\n');
       },
@@ -232,11 +234,16 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
       description:
           "Opens a URL in a new tab of the user's browser, in the BaoCode "
           'tab group, and waits for it to load. Returns the tab id and what '
-          'is on screen: the elements to act on (refs) and the words.',
+          'is on screen: the elements to act on (refs) and the words. '
+          'Close the tabs you open (browser_close) once done with them, '
+          'unless the user is to look at what is in them.',
       inputSchema: {
         'type': 'object',
         'properties': {
-          'url': {'type': 'string', 'description': 'The URL to open.'},
+          'url': {
+            'type': 'string',
+            'description': 'The URL to open, or a local file\'s path.',
+          },
         },
         'required': ['url'],
       },
@@ -247,13 +254,19 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
             await browser.request('tabs.create', {'url': 'about:blank'}) as Map;
         final tabId = tab['tabId'] as int;
         await _watch(tabId);
-        final url = await _reachable(call.cwd, input['url'] as String?);
+        final url = await _reachable(
+          browser,
+          call.cwd,
+          input['url'] as String?,
+        );
         await _loading(
           browser,
           tabId,
           () => browser.cdp(tabId, 'Page.navigate', {'url': url}),
         );
-        return _arrived(browser, tabId);
+        return '${await _arrived(browser, tabId)}\n'
+            'Close it (browser_close) once done, unless the user is to look '
+            'at it.';
       },
     ),
     ClaudeSdkTool(
@@ -280,7 +293,7 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
         await _go(
           browser,
           tabId,
-          await _reachable(call.cwd, input['url'] as String?),
+          await _reachable(browser, call.cwd, input['url'] as String?),
           input['action'] as String?,
         );
         return _arrived(browser, tabId);
@@ -311,7 +324,8 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
     ),
     ClaudeSdkTool(
       name: 'browser_close',
-      description: 'Closes a shared tab.',
+      description:
+          'Closes a shared tab: the ones you opened, once done with them.',
       inputSchema: {
         'type': 'object',
         'properties': {'tabId': _tabId},
@@ -324,11 +338,12 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
     ),
   ];
 
-  /// The browser to use: the last connected.
+  /// The browser to use: the one chosen in Settings → Browser, or the last
+  /// connected when none is (see [BrowserBridge.active]).
   static BrowserConnection _browser() {
     final bridge = BrowserBridge.instance;
-    final browsers = bridge.browsers;
-    if (browsers.isNotEmpty) return browsers.first;
+    final browser = bridge.active;
+    if (browser != null) return browser;
     if (bridge.otherApp) {
       throw StateError(
         'Another BaoCode is connected to the browser: quit it first.',
@@ -337,10 +352,10 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
     if (bridge.mismatched case [final browser, ...]) {
       throw StateError(
         browser.protocol < BrowserBridge.protocol
-            ? "BaoCode's extension in ${browser.browser} is too old for "
+            ? "BaoCode's extension in ${browser.displayName} is too old for "
                   'this BaoCode: the user needs to update it (Settings → '
                   'Browser says how).'
-            : "BaoCode's extension in ${browser.browser} is newer than "
+            : "BaoCode's extension in ${browser.displayName} is newer than "
                   'this BaoCode: the user needs to update BaoCode.',
       );
     }
@@ -383,6 +398,13 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
       final marked = await _mark(image, marks);
       image.dispose();
       image = marked;
+    }
+    // As JPEG again, as the browser gave it: a PNG of a page is several
+    // times the bytes, sent again on every call that has it in context.
+    final jpeg = await imageAsJpeg(image, quality: 75);
+    if (jpeg != null) {
+      image.dispose();
+      return claudeSdkImage(base64Encode(jpeg), 'image/jpeg');
     }
     final png = await image.toByteData(format: ui.ImageByteFormat.png);
     image.dispose();
@@ -468,10 +490,21 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
 
   /// [url] as this machine's browser reaches it, for an agent working in
   /// [cwd]: on an SSH host, its loopback's port forwarded here first, and
-  /// the URL on the port here (see PortForwards.localUrl).
-  static Future<String?> _reachable(String cwd, String? url) async {
+  /// the URL on the port here (see PortForwards.localUrl). A file here, by
+  /// its path too, is its file:// URL, if the extension may reach it.
+  static Future<String?> _reachable(
+    BrowserConnection browser,
+    String cwd,
+    String? url,
+  ) async {
     final host = RemoteLocation.hostOf(cwd);
+    if (url != null && host == null && p.isAbsolute(url)) {
+      url = Uri.file(url).toString();
+    }
     final uri = url == null ? null : Uri.tryParse(url);
+    if (uri != null && uri.isScheme('file') && browser.fileAccess == false) {
+      throw const BrowserError(BrowserConnection.fileAccessHelp);
+    }
     if (host == null || RemoteLocation.isWsl(host) || uri == null) return url;
     try {
       return '${await PortForwards.instance.localUrl(host, uri)}';
@@ -680,8 +713,16 @@ Do not use the browser tools to scrape or bulk-collect data from government, hea
           if (type == 'keyDown' && (modifiers & 4) != 0)
             'commands': ?_commands[key.toLowerCase()],
         });
-    await key0(text == null ? 'rawKeyDown' : 'keyDown');
-    await key0('keyUp');
+    // The modifiers pressed themselves too, around it: pages that follow
+    // them by their own keys (Photopea) see a plain key otherwise.
+    final held = _Held(browser, tabId, parts.join('+'));
+    await held.down();
+    try {
+      await key0(text == null ? 'rawKeyDown' : 'keyDown');
+      await key0('keyUp');
+    } finally {
+      await held.up();
+    }
   }
 
   /// Meta's editing keys, as macOS's commands: the page has them so alone.

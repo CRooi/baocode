@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../vs/editor/common/core/range.dart';
@@ -154,6 +155,7 @@ class EditorSurface extends StatefulWidget {
     this.onContextMenu,
     this.onViewChanged,
     this.onChangeBarTap,
+    this.onReadOnlyEdit,
     this.lineAnnotations,
     this.contentCursor,
   });
@@ -299,9 +301,10 @@ class EditorSurface extends StatefulWidget {
   /// the editor's defaults (see [handleEditorKeyEvent]).
   final EditorKeyResolver? keyResolver;
 
-  /// The text offset under the mouse (null once it leaves the text), with
-  /// the pointer's surface-local position, for hovers and links.
-  final void Function(int? offset, Offset localPosition)? onHover;
+  /// The text offset under the mouse (null off the text), with the
+  /// pointer's global position (null once it left the surface), for hovers
+  /// and links.
+  final void Function(int? offset, Offset? position)? onHover;
 
   /// A primary-button press on the text at [offset]; return true to consume
   /// it (e.g. Cmd/Ctrl+click to go to a definition).
@@ -310,6 +313,10 @@ class EditorSurface extends StatefulWidget {
   /// A secondary-button press on the text, at [globalPosition]: the caret
   /// has moved there unless it was in a selection (`ContextMenuController`).
   final ValueChanged<Offset>? onContextMenu;
+
+  /// Called when the user attempts to edit via keyboard while [readOnly] is
+  /// true, e.g. to show a read-only tooltip at the caret.
+  final VoidCallback? onReadOnlyEdit;
 
   /// Called after the view scrolls or is laid out anew, so overlays anchored
   /// with [EditorSurfaceView] can follow.
@@ -399,6 +406,14 @@ abstract interface class EditorSurfaceView {
   /// or always when [center].
   void revealRange(int start, int end, {bool center = false});
 
+  /// Whether the bottom of the last line is in view (within [tolerance]
+  /// pixels); false before the first layout.
+  bool isAtBottom({double tolerance = 4});
+
+  /// Scrolls so the last line sits at the bottom of the viewport without
+  /// scrolling past it into [EditorSurface.scrollBeyondLastLine].
+  void scrollToBottom();
+
   double get lineHeight;
 
   /// How far the text is scrolled, left and down.
@@ -449,6 +464,7 @@ class _EditorSurfaceState extends State<EditorSurface>
   TextInputConnection? _connection;
   bool _updatingFromPlatform = false;
   bool _scrollToCaret = false;
+  bool _scrollToBottom = false;
 
   // Layout and its inputs.
   ViewportLayout? _layout;
@@ -457,6 +473,7 @@ class _EditorSurfaceState extends State<EditorSurface>
   Size? _layoutSize;
   TextDirection? _layoutDirection;
   TextScaler? _layoutScaler;
+  double? _layoutDevicePixelRatio;
   bool? _layoutWrap;
   Map<int, List<TextSpan>>? _layoutStyledLines;
   HiddenLineRanges? _layoutHidden;
@@ -591,6 +608,7 @@ class _EditorSurfaceState extends State<EditorSurface>
   /// layout; the top for none.
   void _showViewState(EditorViewState? view) {
     _scrollToCaret = false;
+    _scrollToBottom = false;
     _viewRestored = view != null;
     _pendingView = view;
     if (view == null) {
@@ -753,8 +771,10 @@ class _EditorSurfaceState extends State<EditorSurface>
   }
 
   void _onControllerChange() {
-    // While drag-selecting, auto-scroll (not caret reveal) moves the view.
-    if (!_isSelectionDrag) _scrollToCaret = true;
+    // While drag-selecting or during a silent reload, keep scroll as is.
+    if (!_isSelectionDrag && !widget.controller.suppressReveal) {
+      _scrollToCaret = true;
+    }
     _viewRestored = false;
     if (!_updatingFromPlatform) _sendInputWindow();
     _restartBlink();
@@ -946,6 +966,10 @@ class _EditorSurfaceState extends State<EditorSurface>
 
   Future<void> _copyOrCut(CopySelectionTextIntent intent) {
     final controller = widget.controller;
+    if (intent.collapseSelection && widget.readOnly) {
+      widget.onReadOnlyEdit?.call();
+      return Future<void>.value();
+    }
     return intent.collapseSelection
         ? controller.cut(
             canEdit: () => _canEdit && identical(widget.controller, controller),
@@ -954,6 +978,10 @@ class _EditorSurfaceState extends State<EditorSurface>
   }
 
   Future<void> _paste(PasteTextIntent intent) {
+    if (widget.readOnly) {
+      widget.onReadOnlyEdit?.call();
+      return Future<void>.value();
+    }
     final controller = widget.controller;
     return controller.paste(
       canEdit: () => _canEdit && identical(widget.controller, controller),
@@ -966,7 +994,12 @@ class _EditorSurfaceState extends State<EditorSurface>
     // has does nothing: the text system's editing selectors, which such
     // keys still send, are not used.
     if (!_focusNode.hasFocus || widget.keyResolver != null) return;
-    handleEditorSelector(widget.controller, this, selectorName);
+    handleEditorSelector(
+      widget.controller,
+      this,
+      selectorName,
+      onReadOnlyEdit: widget.readOnly ? widget.onReadOnlyEdit : null,
+    );
   }
 
   // EditorViewHost.
@@ -1210,7 +1243,42 @@ class _EditorSurfaceState extends State<EditorSurface>
     final h = layout.viewportSize.height;
     if (!center && caret.top >= 0 && caret.bottom <= h) return;
     _scrollToCaret = false;
+    _scrollToBottom = false;
     _setScroll(top: _scrollTop + caret.top - (h - layout.lineHeight) / 2);
+  }
+
+  double _bottomScrollTop(ViewportLayout layout) =>
+      math.max(0.0, layout.contentHeight - layout.viewportSize.height);
+
+  @override
+  bool isAtBottom({double tolerance = 4}) {
+    final layout = _layout;
+    if (layout == null) return false;
+    return _scrollTop >= _bottomScrollTop(layout) - tolerance;
+  }
+
+  @override
+  void scrollToBottom() {
+    _scrollToCaret = false;
+    _wheel?.stop();
+    _fling?.stop();
+    final layout = _layout;
+    if (layout != null &&
+        identical(_layoutSnapshot, widget.controller.document.snapshot)) {
+      _scrollToBottom = false;
+      _setScroll(top: _bottomScrollTop(layout));
+      return;
+    }
+    _scrollToBottom = true;
+    if (!mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _scrollToBottom) setState(() {});
+      });
+    } else {
+      setState(() {});
+    }
   }
 
   // Scrolling.
@@ -1235,6 +1303,14 @@ class _EditorSurfaceState extends State<EditorSurface>
   double _maxScrollLeft(ViewportLayout layout) =>
       math.max(0.0, _scrollWidth(layout) - layout.viewportSize.width);
 
+  double? _snapPixelRatio(BuildContext context) {
+    if (defaultTargetPlatform != TargetPlatform.windows) return null;
+    return MediaQuery.maybeDevicePixelRatioOf(context);
+  }
+
+  double _paintScrollTop(double scrollTop) =>
+      snapToDevicePixel(scrollTop, _layoutDevicePixelRatio);
+
   /// Scrolls the view, stopping a wheel's notches gliding it unless it is
   /// theirs ([wheel]), and a trackpad's fling unless it is that ([fling]).
   void _setScroll({
@@ -1253,7 +1329,10 @@ class _EditorSurfaceState extends State<EditorSurface>
     setState(() {
       _scrollTop = nextTop;
       _scrollLeft = nextLeft;
-      layout.setScrollOffset(horizontal: nextLeft, vertical: nextTop);
+      layout.setScrollOffset(
+        horizontal: nextLeft,
+        vertical: _paintScrollTop(nextTop),
+      );
     });
     if (!_followingScroll) {
       widget.scrollPosition?.value = Offset(nextLeft, nextTop);
@@ -1265,6 +1344,7 @@ class _EditorSurfaceState extends State<EditorSurface>
 
   void _scrollBy(double dx, double dy) {
     _scrollToCaret = false;
+    _scrollToBottom = false;
     _setScroll(top: _scrollTop + dy, left: _scrollLeft + dx);
   }
 
@@ -1277,6 +1357,7 @@ class _EditorSurfaceState extends State<EditorSurface>
     final layout = _layout;
     if (layout == null) return;
     _scrollToCaret = false;
+    _scrollToBottom = false;
     _fling?.stop();
     (_wheel ??= WheelGlider(vsync: this, move: _glide)).add(
       Offset(dx, dy),
@@ -2057,18 +2138,16 @@ class _EditorSurfaceState extends State<EditorSurface>
   void _onHover(PointerHoverEvent event) {
     _updateHover(event.localPosition);
     _hoverInjection(event.localPosition);
-    _reportTextHover(event.localPosition);
+    _reportTextHover(event);
   }
 
-  int? _hoverOffset;
-
-  void _reportTextHover(Offset? position) {
+  /// Every move, off the text too (a hover card heeds where the pointer
+  /// heads); [event] null: the pointer left.
+  void _reportTextHover(PointerHoverEvent? event) {
     final onHover = widget.onHover;
     if (onHover == null) return;
-    final offset = position == null ? null : textOffsetAt(position);
-    if (offset == null && _hoverOffset == null && position != null) return;
-    _hoverOffset = offset;
-    onHover(offset, position ?? Offset.zero);
+    final offset = event == null ? null : textOffsetAt(event.localPosition);
+    onHover(offset, event?.position);
   }
 
   void _updateHover(Offset position) {
@@ -2148,6 +2227,7 @@ class _EditorSurfaceState extends State<EditorSurface>
       this,
       event,
       resolve: widget.keyResolver,
+      onReadOnlyEdit: widget.readOnly ? widget.onReadOnlyEdit : null,
     );
   }
 
@@ -2436,11 +2516,12 @@ class _EditorSurfaceState extends State<EditorSurface>
     ];
   }
 
-  EditorGutterGlyphs _ensureGlyphs(TextScaler scaler) {
+  EditorGutterGlyphs _ensureGlyphs(TextScaler scaler, double? devicePixelRatio) {
     final theme = widget.theme;
     final key = (
       widget.style,
       scaler,
+      devicePixelRatio,
       theme.lineNumberForeground,
       theme.activeLineNumberForeground,
       theme.foldPlaceholderForeground,
@@ -2451,6 +2532,7 @@ class _EditorSurfaceState extends State<EditorSurface>
     return _glyphs = EditorGutterGlyphs(
       style: widget.style,
       textScaler: scaler,
+      devicePixelRatio: devicePixelRatio,
       foreground: theme.lineNumberForeground,
       activeForeground: theme.activeLineNumberForeground,
       placeholderForeground: theme.foldPlaceholderForeground,
@@ -2462,6 +2544,7 @@ class _EditorSurfaceState extends State<EditorSurface>
     EditorViewGeometry geometry,
     TextDirection direction,
     TextScaler scaler,
+    double? devicePixelRatio,
   ) {
     final size = Size(geometry.contentWidth, geometry.size.height);
     final hidden = switch ((_folding.hiddenLines, widget.hiddenLines)) {
@@ -2491,6 +2574,7 @@ class _EditorSurfaceState extends State<EditorSurface>
         _layoutSize == size &&
         _layoutDirection == direction &&
         _layoutScaler == scaler &&
+        _layoutDevicePixelRatio == devicePixelRatio &&
         _layoutWrap == wrap &&
         identical(_layoutStyledLines, widget.styledLines) &&
         _layoutHidden == hidden &&
@@ -2507,6 +2591,7 @@ class _EditorSurfaceState extends State<EditorSurface>
       wrap: wrap,
       textDirection: direction,
       textScaler: scaler,
+      devicePixelRatio: devicePixelRatio,
       styledLines: widget.styledLines,
       tabSize: widget.controller.tabSize,
       stopRenderingLineAfter: widget.stopRenderingLineAfter,
@@ -2518,7 +2603,7 @@ class _EditorSurfaceState extends State<EditorSurface>
                 ViewportLineDecorations.of(decorations, snapshot, lineNumber),
       previousLayout: current,
       horizontalScrollOffset: _scrollLeft,
-      verticalScrollOffset: _scrollTop,
+      verticalScrollOffset: snapToDevicePixel(_scrollTop, devicePixelRatio),
     );
     current?.dispose();
     _layout = layout;
@@ -2527,6 +2612,7 @@ class _EditorSurfaceState extends State<EditorSurface>
     _layoutSize = size;
     _layoutDirection = direction;
     _layoutScaler = scaler;
+    _layoutDevicePixelRatio = devicePixelRatio;
     _layoutWrap = wrap;
     _layoutStyledLines = widget.styledLines;
     _layoutHidden = hidden;
@@ -2542,6 +2628,7 @@ class _EditorSurfaceState extends State<EditorSurface>
     ViewportLayout layout,
     EditorViewGeometry geometry, {
     required bool content,
+    required double scrollTop,
     EditorGutterGlyphs? glyphs,
   }) {
     final area = content ? geometry.contentRect : geometry.gutterRect;
@@ -2567,7 +2654,10 @@ class _EditorSurfaceState extends State<EditorSurface>
         }
       }
       if (child == null || index >= layout.zones.length) continue;
-      final top = layout.zoneTop(index) - _scrollTop;
+      final top = snapToDevicePixel(
+        layout.zoneTop(index) - scrollTop,
+        layout.devicePixelRatio,
+      );
       final height = layout.zones[index].height;
       if (height <= 0 || top >= area.height || top + height <= 0) continue;
       children.add(
@@ -2609,6 +2699,7 @@ class _EditorSurfaceState extends State<EditorSurface>
         final size = constraints.biggest;
         final direction = Directionality.of(context);
         final scaler = MediaQuery.textScalerOf(context);
+        final pixelRatio = _snapPixelRatio(context);
         final controller = widget.controller;
         final snapshot = controller.document.snapshot;
         final selections = controller.selections;
@@ -2617,7 +2708,7 @@ class _EditorSurfaceState extends State<EditorSurface>
         _syncDecorations();
         _syncFolding(snapshot);
         _revealSelectionsInFolds(selections);
-        final glyphs = _ensureGlyphs(scaler);
+        final glyphs = _ensureGlyphs(scaler, pixelRatio);
         final lineNumbers =
             controller.lineNumbersStyle ??
             (widget.lineNumbers
@@ -2641,7 +2732,13 @@ class _EditorSurfaceState extends State<EditorSurface>
         );
         _geometry = geometry;
         _zones = _computeZones(glyphs.lineHeight);
-        final layout = _ensureLayout(snapshot, geometry, direction, scaler);
+        final layout = _ensureLayout(
+          snapshot,
+          geometry,
+          direction,
+          scaler,
+          pixelRatio,
+        );
         _laidOut = controller;
         if (widget.codeLens != null) _scheduleViewportReport();
         final maxTop = _maxScrollTop(layout);
@@ -2652,11 +2749,26 @@ class _EditorSurfaceState extends State<EditorSurface>
               .clamp(0.0, maxTop);
           _scrollLeft = view.scrollLeft.clamp(0.0, maxLeft);
         }
+        if (_scrollToBottom) {
+          _scrollToBottom = false;
+          _scrollToCaret = false;
+          final nextTop = _bottomScrollTop(layout);
+          if (nextTop != _scrollTop) {
+            _scrollTop = nextTop;
+            if (!_followingScroll) {
+              widget.scrollPosition?.value = Offset(_scrollLeft, _scrollTop);
+            }
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) widget.onViewChanged?.call();
+            });
+          }
+        }
         if (_scrollTop > maxTop || _scrollLeft > maxLeft) {
           _scrollTop = math.min(_scrollTop, maxTop);
           _scrollLeft = math.min(_scrollLeft, maxLeft);
         }
-        layout.setScrollOffset(horizontal: _scrollLeft, vertical: _scrollTop);
+        final paintScrollTop = _paintScrollTop(_scrollTop);
+        layout.setScrollOffset(horizontal: _scrollLeft, vertical: paintScrollTop);
 
         final primary = value.selection;
         final pairs =
@@ -2700,7 +2812,7 @@ class _EditorSurfaceState extends State<EditorSurface>
                   painter: EditorOverlayPainter(
                     layout: layout,
                     contentRect: contentRect,
-                    scrollTop: _scrollTop,
+                    scrollTop: paintScrollTop,
                     scrollLeft: _scrollLeft,
                     theme: theme,
                     selections: selections,
@@ -2724,7 +2836,7 @@ class _EditorSurfaceState extends State<EditorSurface>
                   painter: EditorTextPainter(
                     layout: layout,
                     contentRect: contentRect,
-                    scrollTop: _scrollTop,
+                    scrollTop: paintScrollTop,
                     scrollLeft: _scrollLeft,
                     theme: theme,
                     folding: _folding,
@@ -2737,7 +2849,12 @@ class _EditorSurfaceState extends State<EditorSurface>
               ),
             ),
             if (_zones.isNotEmpty)
-              ..._zoneWidgets(layout, geometry, content: true),
+              ..._zoneWidgets(
+                layout,
+                geometry,
+                content: true,
+                scrollTop: paintScrollTop,
+              ),
             Positioned.fill(
               child: IgnorePointer(
                 child: RepaintBoundary(
@@ -2745,7 +2862,7 @@ class _EditorSurfaceState extends State<EditorSurface>
                     painter: EditorCaretPainter(
                       layout: layout,
                       contentRect: contentRect,
-                      scrollTop: _scrollTop,
+                      scrollTop: paintScrollTop,
                       scrollLeft: _scrollLeft,
                       selections: selections,
                       affinity: primary.affinity,
@@ -2765,7 +2882,7 @@ class _EditorSurfaceState extends State<EditorSurface>
                   painter: EditorGutterPainter(
                     layout: layout,
                     geometry: geometry,
-                    scrollTop: _scrollTop,
+                    scrollTop: paintScrollTop,
                     background: widget.backgroundColor,
                     theme: theme,
                     glyphs: glyphs,
@@ -2793,7 +2910,13 @@ class _EditorSurfaceState extends State<EditorSurface>
               ),
             ),
             if (_zones.isNotEmpty)
-              ..._zoneWidgets(layout, geometry, content: false, glyphs: glyphs),
+              ..._zoneWidgets(
+                layout,
+                geometry,
+                content: false,
+                scrollTop: paintScrollTop,
+                glyphs: glyphs,
+              ),
             if (widget.gutterIconBuilder != null &&
                 widget.glyphMargin &&
                 !_decorations.isEmpty)

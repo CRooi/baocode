@@ -9,6 +9,7 @@ import 'package:flutter/material.dart' hide ColorScheme;
 import '../../chat/chat_keys.dart';
 import '../../chat/chat_width.dart';
 import '../../chat/edit_detail.dart';
+import '../../chat/message_times.dart';
 import '../../chat/reply_scroll.dart';
 import '../../chat/chat_display_settings.dart';
 import '../../chat/user_message_style.dart';
@@ -29,6 +30,7 @@ import '../../l10n/l10n.dart';
 import '../../platform/event_log.dart' show appEvent;
 import '../../theme/app_theme.dart';
 import '../../theme/code_font.dart';
+import '../../theme/linux_code_fonts.dart';
 import '../../theme/window_blur.dart';
 import '../../theme/workbench_theme.dart' show ThemeSettingDefaults;
 import '../user_settings.dart';
@@ -110,17 +112,6 @@ class AppearanceSettingsPage extends StatelessWidget {
       debugPrint('$id not applied: $error');
     }),
   );
-
-  /// The families the dropdown offers: each is put first, then the defaults.
-  static const _codeFontPresets = <String>[
-    'JetBrains Mono',
-    'Fira Code',
-    'Cascadia Code',
-    'Consolas',
-    'Menlo',
-    'Monaco',
-    'Courier New',
-  ];
 
   /// The step of [steps] nearest [value]: the slider's position.
   static int _nearest<T extends num>(List<T> steps, num value) {
@@ -220,6 +211,17 @@ class AppearanceSettingsPage extends StatelessWidget {
     _keep(ChatMinimap.settingKey, ChatMinimap.setting(on));
   }
 
+  void _selectMinimapSide(ChatMinimapSide side) {
+    ChatMinimap.side.value = side;
+    _keep(ChatMinimap.sideKey, ChatMinimap.sideSetting(side));
+  }
+
+  static String _minimapSideName(BuildContext context, ChatMinimapSide side) =>
+      switch (side) {
+        ChatMinimapSide.left => context.l10n.minimapSideLeft,
+        ChatMinimapSide.right => context.l10n.minimapSideRight,
+      };
+
   void _selectMinimapGlass(double opacity) {
     ChatMinimap.glass.value = opacity;
     _keep(ChatMinimap.glassKey, ChatMinimap.glassSetting(opacity));
@@ -243,6 +245,11 @@ class AppearanceSettingsPage extends StatelessWidget {
   void _selectSidebarFontSize(double size) {
     SidebarFontSize.current.value = size;
     _keep(SidebarFontSize.settingKey, SidebarFontSize.setting(size));
+  }
+
+  void _selectMessageTimes(bool on) {
+    MessageTimes.shown.value = on;
+    _keep(MessageTimes.settingKey, MessageTimes.setting(on));
   }
 
   static String elasticityName(
@@ -443,6 +450,7 @@ class AppearanceSettingsPage extends StatelessWidget {
         changes,
         ChatWidth.current,
         UserMessageStyle.current,
+        MessageTimes.shown,
         EditDetail.current,
         ReplyScroll.current,
         MusingsLanguage.current,
@@ -455,11 +463,13 @@ class AppearanceSettingsPage extends StatelessWidget {
         ChatMinimap.enabled,
         ChatMinimap.glass,
         ChatMinimap.elasticity,
+        ChatMinimap.side,
         SidebarTimes.shown,
         SidebarFontSize.current,
         WindowBlur.enabled,
         for (final role in PixelLoaderRole.values) ...[role.style, role.speed],
         CodeFont.families,
+        LinuxCodeFonts.resolved,
         CodeFont.size,
         CodeFont.ligatures,
         CodeFont.uiScale,
@@ -494,6 +504,10 @@ class AppearanceSettingsPage extends StatelessWidget {
         final musingsShown = _musingsLanguageName(
           context,
           MusingsLanguage.current.value,
+        );
+        final minimapSideShown = _minimapSideName(
+          context,
+          ChatMinimap.side.value,
         );
         final glass = ChatMinimap.glass.value;
         final glassShown = '${(glass * 100).round()}%';
@@ -615,6 +629,12 @@ class AppearanceSettingsPage extends StatelessWidget {
                       ],
                     ]),
                   ),
+                ),
+                SettingsSwitchRow(
+                  label: l10n.appearanceSettingsMessageTimes,
+                  description: l10n.appearanceSettingsMessageTimesDescription,
+                  value: MessageTimes.shown.value,
+                  onChanged: _selectMessageTimes,
                 ),
                 SettingsRow(
                   label: l10n.appearanceSettingsEditDetail,
@@ -751,6 +771,28 @@ class AppearanceSettingsPage extends StatelessWidget {
                 ),
                 if (ChatMinimap.enabled.value)
                   SettingsRow(
+                    label: l10n.appearanceSettingsMinimapSide,
+                    description: l10n.appearanceSettingsMinimapSideDescription,
+                    trailing: SettingsDropdown(
+                      current: minimapSideShown,
+                      width: 220,
+                      semanticLabel: l10n.appearanceSettingsMinimapSideLabel(
+                        minimapSideShown,
+                      ),
+                      entries: () => ideMenuGroups([
+                        [
+                          for (final side in ChatMinimapSide.values)
+                            IdeMenuAction(
+                              _minimapSideName(context, side),
+                              checked: side == ChatMinimap.side.value,
+                              onSelected: () => _selectMinimapSide(side),
+                            ),
+                        ],
+                      ]),
+                    ),
+                  ),
+                if (ChatMinimap.enabled.value)
+                  SettingsRow(
                     label: l10n.appearanceSettingsMinimapGlass,
                     description: l10n.appearanceSettingsMinimapGlassDescription,
                     trailing: SettingsSlider(
@@ -855,25 +897,30 @@ class AppearanceSettingsPage extends StatelessWidget {
                     semanticLabel: l10n.appearanceSettingsCodeFontLabel(
                       _familyName(context, families),
                     ),
-                    entries: () => ideMenuGroups([
-                      [
-                        IdeMenuAction(
-                          l10n.appearanceSettingsCodeFontDefault,
-                          checked: listEquals(
-                            families,
-                            CodeFont.defaultFamilies,
-                          ),
-                          onSelected: () =>
-                              _selectFamilies(CodeFont.defaultFamilies),
-                        ),
-                        for (final name in _codeFontPresets)
+                    entries: () {
+                      // On Linux, what it offers loaded ahead of a pick.
+                      unawaited(LinuxCodeFonts.preloadPresets());
+                      return ideMenuGroups([
+                        [
                           IdeMenuAction(
-                            name,
-                            checked: listEquals(families, _presetOf(name)),
-                            onSelected: () => _selectFamilies(_presetOf(name)),
+                            l10n.appearanceSettingsCodeFontDefault,
+                            checked: listEquals(
+                              families,
+                              CodeFont.defaultFamilies,
+                            ),
+                            onSelected: () =>
+                                _selectFamilies(CodeFont.defaultFamilies),
                           ),
-                      ],
-                    ]),
+                          for (final name in CodeFont.familyPresets)
+                            IdeMenuAction(
+                              name,
+                              checked: listEquals(families, _presetOf(name)),
+                              onSelected: () =>
+                                  _selectFamilies(_presetOf(name)),
+                            ),
+                        ],
+                      ]);
+                    },
                   ),
                 ),
                 // Not const: it must redraw as the font, size or ligatures
@@ -973,7 +1020,7 @@ class AppearanceSettingsPage extends StatelessWidget {
                           checked: terminalFamilies == null,
                           onSelected: () => _selectTerminalFamilies(null),
                         ),
-                        for (final name in _codeFontPresets)
+                        for (final name in CodeFont.familyPresets)
                           IdeMenuAction(
                             name,
                             checked:
@@ -1054,6 +1101,7 @@ class _TerminalFontPreview extends StatelessWidget {
         terminalColorTheme,
         CodeFont.families,
         CodeFont.terminalFamilies,
+        LinuxCodeFonts.resolved,
         CodeFont.terminalSize,
       ]),
       builder: (context, _) {
