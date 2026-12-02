@@ -15,7 +15,7 @@ import '../../keybindings/chat_keybindings.dart';
 import '../../keybindings/key_chord.dart';
 import '../../keybindings/keybinding_service.dart';
 import '../../l10n/l10n.dart';
-import '../../models/model_provider.dart' show formatTokens, parseModelRef;
+import '../../models/model_provider.dart' show formatTokens;
 import '../../remote/remote_location.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/workbench_theme.dart' show WorkbenchColors, themeColors;
@@ -2501,7 +2501,7 @@ class ChatComposerState extends State<ChatComposer>
   /// lately); [fallback] when neither is known, nor to be.
   String _ringHover(ChatSession session, String fallback) {
     final l10n = context.l10n;
-    if (parseModelRef(session.models?.selected.id) != null) {
+    if (!session.reportsAccountUsage) {
       final usage = session.context;
       return usage == null
           ? fallback
@@ -2524,7 +2524,12 @@ class ChatComposerState extends State<ChatComposer>
         l10n.composerLimitFiveHour(used),
       if (percent('seven_day') case final used?) l10n.composerLimitWeekly(used),
     ];
-    return lines.isEmpty ? fallback : lines.join('\n');
+    if (lines.isNotEmpty) return lines.join('\n');
+    final labeled = [
+      for (final limit in limits)
+        '${limit.label}: ${(_used(limit) * 100).round()}%',
+    ];
+    return labeled.isEmpty ? fallback : labeled.join('\n');
   }
 
   Widget _buildToolbar() {

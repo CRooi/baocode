@@ -10,7 +10,6 @@ import '../kernel/kernel_registry.dart';
 import '../kernel/kernel_types.dart';
 import '../kernel/prompt_suggestions.dart';
 import '../kernel/transcript.dart';
-import '../models/model_provider.dart' show parseModelRef;
 import '../platform/native_path.dart';
 import '../remote/remote_location.dart';
 import '../swarm/swarm_model.dart';
@@ -550,9 +549,11 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
     _ => null,
   };
 
-  /// Account quotas belong to built-in models, not a third-party upstream.
-  bool get reportsAccountUsage =>
-      _kernel is ReportsUsage && parseModelRef(models?.selected.id) == null;
+  /// Whether the selected model reports account-level quota limits.
+  bool get reportsAccountUsage => switch (_kernel) {
+    final ReportsUsage kernel => kernel.reportsAccountUsage,
+    _ => false,
+  };
 
   /// Cost and account limits; null when the kernel does not report them.
   UsageStats? get stats {

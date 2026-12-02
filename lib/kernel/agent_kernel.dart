@@ -253,6 +253,9 @@ abstract interface class ReportsContext {
 
 /// Reports cost and account limits (see [StatsReported]).
 abstract interface class ReportsUsage {
+  /// Whether the model in use has account-level quota limits.
+  bool get reportsAccountUsage;
+
   /// The account's limits as last known, from any session: what a session
   /// shows before it reports its own.
   List<RateLimitWindow> get accountLimits;

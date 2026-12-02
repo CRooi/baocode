@@ -3049,6 +3049,9 @@ class ClaudeCodeKernel
   }
 
   @override
+  bool get reportsAccountUsage => _onAgy || _usesAccountUsage;
+
+  @override
   List<RateLimitWindow> get accountLimits =>
       _onAgy ? _currentAgyLimits : (_usesAccountUsage ? _limits : const []);
 
@@ -3080,10 +3083,18 @@ class ClaudeCodeKernel
   }
 
   @override
-  bool get usageFresh => switch (_usageFetchedAt) {
-    final at? => DateTime.now().difference(at) < _usageFresh,
-    null => false,
-  };
+  bool get usageFresh {
+    if (_onAgy) {
+      final cached = AgyRuntime.local.cachedQuota;
+      return cached != null &&
+          cached.isNotEmpty &&
+          DateTime.now().difference(cached.fetchedAt) < _agyUsageFresh;
+    }
+    return switch (_usageFetchedAt) {
+      final at? => DateTime.now().difference(at) < _usageFresh,
+      null => false,
+    };
+  }
 
   @override
   bool get usageChecking => _fetchingUsage != null || _fetchingAgyUsage != null;
@@ -4734,6 +4745,7 @@ class ClaudeCodeKernel
     // Taken up with the next message (see _applyWindow).
     emitInfoChanged();
     _syncContextWindow();
+    _reportStats();
   }
 
   /// Notes the effort and context of the model in use, to go back to.
