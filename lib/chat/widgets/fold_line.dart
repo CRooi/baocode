@@ -106,14 +106,12 @@ class StepsFoldLine extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final count = TextStyle(fontWeight: FontWeight.w600);
-    final faint = TextStyle(color: AppColors.textFaint);
-    final actions = _actions(tally, l10n);
+    final line = text(tally, l10n: l10n);
     return _FoldSemantics(
       expanded: expanded,
       onToggle: onToggle,
       child: StepHeader(
-        verb: text(tally, l10n: l10n),
+        verb: line,
         expanded: expanded,
         onToggle: onToggle,
         trailingGap: 0,
@@ -125,35 +123,12 @@ class StepsFoldLine extends StatelessWidget {
         ),
         spans: [
           TextSpan(
-            style: faint,
-            children: [
-              for (final (i, (phrase, n)) in actions.indexed) ...[
-                if (i > 0) TextSpan(text: l10n.stepsSeparator),
-                ..._withCount(phrase, n, count),
-              ],
-              if (_thought(tally, l10n) case final thought?)
-                TextSpan(text: ' · $thought'),
-            ],
+            text: line,
+            style: TextStyle(color: AppColors.textFaint),
           ),
         ],
       ),
     );
-  }
-
-  /// [phrase] with its [count] in [style].
-  static List<InlineSpan> _withCount(
-    String phrase,
-    int count,
-    TextStyle style,
-  ) {
-    final digits = '$count';
-    final at = phrase.indexOf(digits);
-    if (at < 0) return [TextSpan(text: phrase)];
-    return [
-      TextSpan(text: phrase.substring(0, at)),
-      TextSpan(text: digits, style: style),
-      TextSpan(text: phrase.substring(at + digits.length)),
-    ];
   }
 }
 
@@ -230,10 +205,6 @@ class WorkFoldLine extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final faint = TextStyle(color: AppColors.textFaint);
-    final stepCount = TextStyle(
-      color: AppColors.text,
-      fontWeight: FontWeight.w600,
-    );
     final count = TextStyle(
       fontFamily: AppFonts.mono,
       fontFamilyFallback: AppFonts.monoFallbacks,
@@ -242,14 +213,17 @@ class WorkFoldLine extends StatelessWidget {
     final shownTally = !expanded && tally != null && !tally!.isEmpty
         ? tally
         : null;
-    final actions = shownTally == null
-        ? const <(String, int)>[]
-        : StepsFoldLine._actions(shownTally, l10n, capitalize: false);
-    final thought = shownTally == null
+    final steps = shownTally == null
         ? null
-        : StepsFoldLine._thought(shownTally, l10n);
+        : StepsFoldLine.text(shownTally, l10n: l10n, capitalize: false);
     final header = StepHeader(
-      verb: text(worked, edits, tally: shownTally, l10n: l10n, stopped: stopped),
+      verb: text(
+        worked,
+        edits,
+        tally: shownTally,
+        l10n: l10n,
+        stopped: stopped,
+      ),
       expanded: expanded,
       onToggle: onToggle,
       trailingGap: 0,
@@ -278,14 +252,8 @@ class WorkFoldLine extends StatelessWidget {
               ),
             ),
         ],
-        if (actions.isNotEmpty) ...[
-          TextSpan(text: ' · ', style: faint),
-          for (final (i, (phrase, n)) in actions.indexed) ...[
-            if (i > 0) TextSpan(text: l10n.stepsSeparator),
-            ...StepsFoldLine._withCount(phrase, n, stepCount),
-          ],
-        ],
-        if (thought != null) TextSpan(text: ' · $thought', style: faint),
+        if (steps != null && steps.isNotEmpty)
+          TextSpan(text: ' · $steps', style: faint),
       ],
     );
     return _FoldSemantics(
