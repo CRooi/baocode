@@ -44,6 +44,7 @@ class ComposerPicker extends StatefulWidget {
     this.descriptionAside = false,
     this.settingsOf,
     this.submenuOf,
+    this.submenuHeadings = false,
     this.checks,
     this.emphasized = false,
     this.foreground,
@@ -88,6 +89,9 @@ class ComposerPicker extends StatefulWidget {
   /// but opens them; checked when [selected] is among them. None for an
   /// empty list. Not with [settingsOf].
   final List<KernelOption> Function(KernelOption option)? submenuOf;
+
+  /// Heads each group in a submenu with its icon and name.
+  final bool submenuHeadings;
 
   /// Which of a submenu's options are checked, where each has one (each
   /// folder's branch); [selected] if null.
@@ -504,9 +508,8 @@ class ComposerPickerState extends State<ComposerPicker> {
   List<ModelSettingChoice> _settingsFor(int index) =>
       _settings[index] ??= _settingsOfOption(widget.options[index]);
 
-  /// [option]'s settings; its submenu, as settings of the menu's own kind,
-  /// with no heading: one for each run of options in one group, a line
-  /// between them.
+  /// [option]'s settings; its submenu, as settings of the menu's own kind:
+  /// one for each run of options in one group, a line between them.
   List<ModelSettingChoice> _settingsOfOption(KernelOption option) {
     final submenuOf = widget.submenuOf;
     if (submenuOf == null) return widget.settingsOf?.call(option) ?? const [];
@@ -983,6 +986,33 @@ class ComposerPickerState extends State<ComposerPicker> {
                     heading,
                     style: TextStyle(color: AppColors.textFaint, fontSize: 11),
                   ),
+                ),
+              ),
+            ),
+          if (widget.submenuHeadings ? setting.options.first.group : null
+              case final group?)
+            SizedBox(
+              height: _settingHeaderHeight,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(
+                  children: [
+                    if (group.iconBuilder case final icon?) ...[
+                      icon(12, AppColors.textFaint),
+                      const SizedBox(width: 6),
+                    ],
+                    Flexible(
+                      child: Text(
+                        group.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: AppColors.textFaint,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

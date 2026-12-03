@@ -194,8 +194,25 @@ class SessionModelPicker extends StatelessWidget {
     return [for (final family in _families) ?newest(family)];
   }
 
+  /// The models of the subscription [selected] runs on, other than
+  /// Claude's; none where it is on none.
+  static List<KernelOption> _subscriptionModels(
+    KernelOption selected,
+    List<KernelOption> options,
+  ) {
+    final provider = ModelProviders.current.provider(
+      parseModelRef(selected.id)?.provider,
+    );
+    if (provider == null || !provider.protocol.subscription) return const [];
+    return [
+      for (final option in options)
+        if (option.group?.id == provider.id) option,
+    ];
+  }
+
   /// The simple picker (Settings → General), on Claude Code's CLI: the
-  /// newest of each family, effort and context, and the rest under More models.
+  /// models of the subscription in use (Claude's: the newest of each
+  /// family), effort and context, and the rest under More models.
   /// Null where it does not apply, for the full one.
   Widget? _buildSimple(BuildContext context, KernelChoice model) {
     if (!SimpleModelPickerSetting.current() ||
@@ -203,12 +220,15 @@ class SessionModelPicker extends StatelessWidget {
         ClaudeCore.current() != ClaudeCore.cli) {
       return null;
     }
-    final newest = newestOfFamilies(model.options);
-    if (newest.isEmpty) return null;
+    final subscribed = _subscriptionModels(model.selected, model.options);
+    final shown = subscribed.isEmpty
+        ? newestOfFamilies(model.options)
+        : subscribed;
+    if (shown.isEmpty) return null;
     final l10n = context.l10n;
     final rest = [
       for (final option in model.options)
-        if (!newest.contains(option)) option,
+        if (!shown.contains(option)) option,
     ];
     final settings = session.modelSettings(model.selected.id);
     final effort = settings
@@ -263,7 +283,7 @@ class SessionModelPicker extends StatelessWidget {
       refreshTooltip: l10n.composerRefreshModels,
       refreshFailed: l10n.composerRefreshModelsFailed,
       options: [
-        ...newest,
+        ...shown,
         if (efforts.isNotEmpty) effortRow,
         if (contexts.isNotEmpty) contextRow,
         if (rest.isNotEmpty) moreRow,
@@ -278,6 +298,7 @@ class SessionModelPicker extends StatelessWidget {
         _moreRow => rest,
         _ => const [],
       },
+      submenuHeadings: true,
       checks: (option) => option.id.startsWith(_effortPrefix)
           ? option.id == '$_effortPrefix${effort?.selected?.id}'
           : option.id.startsWith(_contextPrefix)

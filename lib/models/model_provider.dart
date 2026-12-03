@@ -48,6 +48,9 @@ enum ProviderProtocol {
   /// a base URL.
   bool get usesAccounts => this == codex || this == antigravity;
 
+  /// Runs on an account's plan, not a key.
+  bool get subscription => usesAccounts || this == agy;
+
   /// Whether an upstream may be switched to it: Antigravity no longer, as
   /// Google's terms forbid it outside its own tools; those that speak it
   /// already keep it. Its CLI ([agy]), Google's own tool, may be.
