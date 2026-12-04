@@ -6,6 +6,9 @@
 library;
 
 import 'dart:convert';
+import 'dart:math' as math;
+
+import '../review/line_diff.dart' show LineHunk, diffLines;
 
 /// A tool call as agy reported it so far: `tool_call`, then its updates.
 class AcpToolCall {
@@ -386,13 +389,13 @@ Map<String, Object?> _todo(String content, Object? status) => {
             input: {'file_path': diff.path, 'content': diff.newText},
           );
         }
-        final hunk = _hunk(diff.oldText!, diff.newText, 0);
+        final change = _change(diff.oldText!, diff.newText, 0);
         return (
           name: 'Edit',
           input: {
             'file_path': diff.path,
-            'old_string': hunk?.before ?? diff.oldText,
-            'new_string': hunk?.after ?? diff.newText,
+            'old_string': change?.before ?? diff.oldText,
+            'new_string': change?.after ?? diff.newText,
           },
         );
       }
@@ -553,64 +556,87 @@ claudeToolResult(
       final offset = at <= 0
           ? 0
           : '\n'.allMatches(fileText!.substring(0, at)).length;
-      final hunk = _hunk(before, diff.newText, offset);
+      final change = _change(before, diff.newText, offset);
       return (
         content: 'The file ${diff.path} has been updated successfully.',
         isError: false,
         structured: {
           'filePath': diff.path,
-          'oldString': hunk?.before ?? before,
-          'newString': hunk?.after ?? diff.newText,
+          'oldString': change?.before ?? before,
+          'newString': change?.after ?? diff.newText,
           if (fileText == diff.newText) 'originalFile': before,
-          'structuredPatch': [?hunk?.patch],
+          'structuredPatch': change?.patch ?? const <Object?>[],
         },
       );
   }
   return (content: content, isError: call.failed, structured: null);
 }
 
-/// The lines [before] and [after] differ by, with up to three alike on
-/// either side, as a patch's hunk, its first line [offset] lines into the
-/// file; null when they do not differ.
-({String before, String after, Map<String, Object?> patch})? _hunk(
+/// What [before] and [after] differ by, from the first line to the last
+/// that does, and as a patch's hunks, each with up to three lines alike on
+/// either side; they begin [offset] lines into the file. Null when they do
+/// not differ.
+({String before, String after, List<Map<String, Object?>> patch})? _change(
   String before,
   String after,
   int offset,
 ) {
   final a = before.split('\n');
   final b = after.split('\n');
-  var start = 0;
-  while (start < a.length && start < b.length && a[start] == b[start]) {
-    start++;
-  }
-  if (start == a.length && start == b.length) return null;
-  var end = 0;
-  while (end < a.length - start &&
-      end < b.length - start &&
-      a[a.length - 1 - end] == b[b.length - 1 - end]) {
-    end++;
-  }
   const context = 3;
-  final from = start < context ? 0 : start - context;
-  final tail = end < context ? end : context;
-  final oldLines = a.sublist(from, a.length - end + tail);
-  final newLines = b.sublist(from, b.length - end + tail);
+  // Changes near each other share a hunk.
+  final groups = <List<LineHunk>>[];
+  for (final change in diffLines(a, b)) {
+    if (groups.isNotEmpty &&
+        change.aStart - groups.last.last.aEnd <= context * 2) {
+      groups.last.add(change);
+    } else {
+      groups.add([change]);
+    }
+  }
+  if (groups.isEmpty) return null;
+
+  ({int aFrom, int aTo, int bFrom, int bTo}) span(
+    LineHunk first,
+    LineHunk last,
+  ) {
+    final lead = math.min(context, first.aStart);
+    final tail = math.min(context, a.length - last.aEnd);
+    return (
+      aFrom: first.aStart - lead,
+      aTo: last.aEnd + tail,
+      bFrom: first.bStart - lead,
+      bTo: last.bEnd + tail,
+    );
+  }
+
+  Map<String, Object?> hunk(List<LineHunk> changes) {
+    final at = span(changes.first, changes.last);
+    final lines = <String>[];
+    var kept = at.aFrom;
+    for (final change in changes) {
+      lines.addAll([
+        for (final line in a.sublist(kept, change.aStart)) ' $line',
+        for (final line in a.sublist(change.aStart, change.aEnd)) '-$line',
+        for (final line in b.sublist(change.bStart, change.bEnd)) '+$line',
+      ]);
+      kept = change.aEnd;
+    }
+    lines.addAll([for (final line in a.sublist(kept, at.aTo)) ' $line']);
+    return {
+      'oldStart': offset + at.aFrom + 1,
+      'oldLines': at.aTo - at.aFrom,
+      'newStart': offset + at.bFrom + 1,
+      'newLines': at.bTo - at.bFrom,
+      'lines': lines,
+    };
+  }
+
+  final whole = span(groups.first.first, groups.last.last);
   return (
-    before: oldLines.join('\n'),
-    after: newLines.join('\n'),
-    patch: {
-      'oldStart': offset + from + 1,
-      'oldLines': oldLines.length,
-      'newStart': offset + from + 1,
-      'newLines': newLines.length,
-      'lines': [
-        for (final line in a.sublist(from, start)) ' $line',
-        for (final line in a.sublist(start, a.length - end)) '-$line',
-        for (final line in b.sublist(start, b.length - end)) '+$line',
-        for (final line in a.sublist(a.length - end, a.length - end + tail))
-          ' $line',
-      ],
-    },
+    before: a.sublist(whole.aFrom, whole.aTo).join('\n'),
+    after: b.sublist(whole.bFrom, whole.bTo).join('\n'),
+    patch: [for (final group in groups) hunk(group)],
   );
 }
 
