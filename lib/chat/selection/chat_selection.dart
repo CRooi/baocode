@@ -12,6 +12,7 @@
 // shown is only asked where its characters are.
 
 import 'dart:math' as math;
+import 'dart:ui' show BoxHeightStyle;
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
@@ -220,10 +221,13 @@ class _ParagraphLeaf implements ChatTextLeaf {
   int positionAt(Offset local) =>
       paragraph.getPositionForOffset(local).offset.clamp(0, text.length);
 
+  /// Each as high as its line, not as its run's font (code's, a fallback's
+  /// for CJK), uneven along the line.
   @override
   List<Rect> rectsFor(int start, int end) => [
     for (final box in paragraph.getBoxesForSelection(
       TextSelection(baseOffset: start, extentOffset: end),
+      boxHeightStyle: BoxHeightStyle.max,
     ))
       box.toRect(),
   ];
@@ -345,6 +349,18 @@ class _Unselectable extends SingleChildRenderObjectWidget {
 }
 
 class RenderChatUnselectable extends RenderProxyBox {}
+
+/// Text copied with what is selected around it, but not highlighted (a
+/// list's markers).
+class ChatUnhighlighted extends SingleChildRenderObjectWidget {
+  const ChatUnhighlighted({super.key, super.child});
+
+  @override
+  RenderChatUnhighlighted createRenderObject(BuildContext context) =>
+      RenderChatUnhighlighted();
+}
+
+class RenderChatUnhighlighted extends RenderProxyBox {}
 
 /// Text that copies its pieces on one line apart by [separator] (a table's
 /// cells by tabs), not by a space.
@@ -1546,6 +1562,34 @@ class RenderChatSelectionItem extends RenderProxyBox {
     return ChatTextPos(index, best, leaf.positionAt(local));
   }
 
+  /// Whether [leaf] is in a [ChatUnhighlighted].
+  bool _unhighlighted(ChatTextLeaf leaf) {
+    RenderObject? node = leaf.box;
+    while (node != null && !identical(node, this)) {
+      if (node is RenderChatUnhighlighted) return true;
+      node = node.parent;
+    }
+    return false;
+  }
+
+  /// [rects] with those side by side on a line made one: no seams between.
+  static List<Rect> _joined(List<Rect> rects) {
+    final joined = <Rect>[];
+    for (final rect in rects) {
+      final last = joined.lastOrNull;
+      if (last != null &&
+          (last.top - rect.top).abs() < .01 &&
+          (last.bottom - rect.bottom).abs() < .01 &&
+          ((last.right - rect.left).abs() < .5 ||
+              (last.left - rect.right).abs() < .5)) {
+        joined.last = last.expandToInclude(rect);
+      } else {
+        joined.add(rect);
+      }
+    }
+    return joined;
+  }
+
   @override
   void paint(PaintingContext context, Offset offset) {
     super.paint(context, offset);
@@ -1559,11 +1603,12 @@ class RenderChatSelectionItem extends RenderProxyBox {
       final range = ranges[i];
       final leaf = leaves[i];
       if (range.end <= range.start || !leaf.box.attached) continue;
+      if (_unhighlighted(leaf)) continue;
       final rects = leaf.rectsFor(range.start, range.end);
       if (rects.isEmpty) continue;
       final visible = _visibleIn(leaf);
       final transform = leaf.box.getTransformTo(this);
-      for (final rect in rects) {
+      for (final rect in _joined(rects)) {
         final shown = rect.intersect(visible);
         if (shown.isEmpty) continue;
         canvas.drawRect(

@@ -14,7 +14,8 @@ import '../../theme/pixel_snapped_text_scaler.dart';
 import '../../theme/workbench_theme.dart' show WorkbenchThemeScope, themeColors;
 import '../../workspace/editor_launcher.dart';
 import '../chat_display_settings.dart';
-import '../selection/chat_selection.dart' show ChatUnselectable;
+import '../selection/chat_selection.dart'
+    show ChatUnhighlighted, ChatUnselectable;
 import '../side_panel/file_link.dart';
 import '../side_panel/file_link_menu.dart';
 import '../composer/composer_embeds.dart' show FileImageChip;
@@ -867,7 +868,9 @@ class _List extends StatelessWidget {
               children: [
                 SizedBox(
                   width: _isTask(item) ? 22 : (ordered ? 24 : 18),
-                  child: _marker(item, ordered ? '${start + i}.' : '•'),
+                  child: ChatUnhighlighted(
+                    child: _marker(item, ordered ? '${start + i}.' : '•'),
+                  ),
                 ),
                 Expanded(child: _itemBody(item, scaler)),
               ],
