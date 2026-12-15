@@ -438,6 +438,8 @@ class AgyTransportCore {
         _respond(id, {'mcpServers': const []});
       case 'cancel_async_message':
         final uuid = request['message_uuid'];
+        // One steered in is with agy already: shown, not taken back.
+        if (_steered.any((m) => m.uuid == uuid)) _showSteered(now: true);
         final queued = _queue.indexWhere((m) => m['uuid'] == uuid);
         if (queued >= 0) {
           _queue.removeAt(queued);
@@ -546,8 +548,12 @@ class AgyTransportCore {
     if (slashName == 'compact' || slashName == 'plan') {
       return false;
     }
-    _closeOpen();
-    _takeUp(uuid, content);
+    // Sent at once, shown once the thought or tool call it cut in on is
+    // done: till then it stays in the queue, as one taken into the turn.
+    // Text is ended here: the answer to it would run on in the same block.
+    if (_block?.kind == _BlockKind.text) _closeOpen();
+    _steered.add((uuid: uuid, content: content));
+    _showSteered();
     turn
       ..begun = DateTime.now()
       ..prompt = connection.request('session/prompt', {
@@ -557,9 +563,25 @@ class AgyTransportCore {
     return true;
   }
 
+  /// Messages steered into the turn ([_steer]) and not yet shown.
+  final List<({String uuid, List<Map<String, Object?>> content})> _steered = [];
+
+  /// Shows the messages steered in, once no thought or text is being
+  /// written and no foreground tool call runs; all of them when [now].
+  void _showSteered({bool now = false}) {
+    if (_steered.isEmpty) return;
+    if (!now && (_block != null || _hasRunningForegroundTool)) return;
+    final shown = [..._steered];
+    _steered.clear();
+    for (final message in shown) {
+      _takeUp(message.uuid, message.content);
+    }
+  }
+
   /// Steers the next queued `priority: next`/`now` message into the active
   /// turn once no foreground tool call is running.
   void _drainSteerableQueued() {
+    _showSteered();
     if (_queue.isEmpty || _hasRunningForegroundTool) return;
     final next = _queue.first;
     if (_steer(next)) {
@@ -724,6 +746,7 @@ class AgyTransportCore {
     _closeOpen();
     final interrupted = turn.cancelled || stopReason == 'cancelled';
     _settleCalls(interrupted: interrupted || error != null);
+    _showSteered(now: true);
     if (interrupted) {
       _appendUser('[Request interrupted by user]');
     }
@@ -3428,11 +3451,12 @@ class AgyTransportCore {
         'parent_tool_use_id': null,
         'uuid': newUuid(),
       });
-      return;
+    } else {
+      _assistant(block.id, [
+        {'type': 'text', 'text': text},
+      ]);
     }
-    _assistant(block.id, [
-      {'type': 'text', 'text': text},
-    ]);
+    _showSteered();
   }
 
   Map<String, Object?> _message(
