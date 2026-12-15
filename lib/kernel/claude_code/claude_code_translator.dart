@@ -336,6 +336,10 @@ class ClaudeTranslator {
   final Map<String, String> _blockIds = {};
   final Map<String, StringBuffer> _thoughts = {};
   final Map<String, DateTime> _thinkingStarted = {};
+
+  /// How long a thought streamed for, once ended, until its whole message
+  /// comes after (Antigravity's): that message keeps the time.
+  final Map<String, int> _thoughtSeconds = {};
   final Map<String, int> _thinkingTokens = {};
   final Map<String, int> _textLength = {};
 
@@ -1157,21 +1161,18 @@ class ClaudeTranslator {
     final started = _thinkingStarted.remove(id);
     final text = (whole == null || whole.isEmpty) ? streamed : whole;
     final tokens = math.max(_thinkingTokens.remove(id) ?? 0, text.length ~/ 4);
+    final seconds = math.max(
+      1,
+      started == null
+          ? 0
+          : (DateTime.now().difference(started).inMilliseconds / 1000).round(),
+    );
+    if (whole == null) _thoughtSeconds[id] = seconds;
     emit(
       ItemCompleted(
         nextSeq(),
         id,
-        item: ThinkingItem(
-          text: text,
-          tokens: tokens,
-          seconds: math.max(
-            1,
-            started == null
-                ? 0
-                : (DateTime.now().difference(started).inMilliseconds / 1000)
-                      .round(),
-          ),
-        ),
+        item: ThinkingItem(text: text, tokens: tokens, seconds: seconds),
       ),
     );
   }
@@ -1263,12 +1264,17 @@ class ClaudeTranslator {
           }
         case 'thinking' || 'redacted_thinking':
           final text = block['thinking'] as String? ?? '';
+          final streamedFor = _thoughtSeconds.remove(id);
           if (_thoughts.containsKey(id)) {
             _completeThought(id, text);
           } else if (parent == null && text.trim().isNotEmpty) {
             _put(
               id,
-              ThinkingItem(text: text, tokens: text.length ~/ 4, seconds: 1),
+              ThinkingItem(
+                text: text,
+                tokens: text.length ~/ 4,
+                seconds: streamedFor ?? 1,
+              ),
             );
           }
         case 'tool_use':
@@ -1315,6 +1321,7 @@ class ClaudeTranslator {
       if (unclaimed) {
         _thoughts.remove(id);
         _thinkingStarted.remove(id);
+        _thoughtSeconds.remove(id);
         _thinkingTokens.remove(id);
         _textLength.remove(id);
         _blankText.remove(id);
@@ -1345,6 +1352,7 @@ class ClaudeTranslator {
       if (id == null) continue;
       _thoughts.remove(id);
       _thinkingStarted.remove(id);
+      _thoughtSeconds.remove(id);
       _thinkingTokens.remove(id);
       _textLength.remove(id);
       _blankText.remove(id);
