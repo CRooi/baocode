@@ -964,6 +964,10 @@ class _ProviderSettingsPageState extends State<ProviderSettingsPage> {
   @override
   void dispose() {
     if (ProjectIconPicker.showsFor(_iconOwner)) ProjectIconPicker.close();
+    if (_openModelIconOwner case final owner?
+        when ProjectIconPicker.showsFor(owner)) {
+      ProjectIconPicker.close();
+    }
     _login?.cancel();
     _closed.complete();
     _search.dispose();
@@ -1105,6 +1109,8 @@ class _ProviderSettingsPageState extends State<ProviderSettingsPage> {
   /// Whose icon picker it is: the upstream's.
   (String, String) get _iconOwner => ('provider', _provider.id);
 
+  Object? _openModelIconOwner;
+
   /// Shows the icon picker under [anchor] (global), or closes it.
   void _toggleIconPicker(Workspace workspace, Rect anchor) {
     final site = providerSite(_providerNow);
@@ -1120,6 +1126,33 @@ class _ProviderSettingsPageState extends State<ProviderSettingsPage> {
         brands: true,
       ),
       of: _iconOwner,
+      anchor: anchor,
+    );
+  }
+
+  void _toggleModelIconPicker(
+    Workspace workspace,
+    ProviderModel model,
+    Rect anchor,
+  ) {
+    final owner = ('model', _provider.id, model.id);
+    _openModelIconOwner = owner;
+    ProjectIconPicker.toggleFor(
+      context,
+      workspace: workspace,
+      target: IconPickerTarget(
+        icon: () => _providerNow.model(model.id)?.icon,
+        setIcon: (icon) {
+          final current = _providerNow.model(model.id) ?? model;
+          unawaited(
+            _save(_providerNow.withModel(current.copyWith(icon: () => icon))),
+          );
+        },
+        changes: _providers,
+        site: providerSite(_providerNow),
+        brands: true,
+      ),
+      of: owner,
       anchor: anchor,
     );
   }
@@ -1220,6 +1253,7 @@ class _ProviderSettingsPageState extends State<ProviderSettingsPage> {
       provider: _provider,
       model: model,
       template: template,
+      workspace: widget.workspace,
     );
     if (edited != null) await _save(_providerNow.withModel(edited));
   }
@@ -2088,6 +2122,7 @@ class _ProviderSettingsPageState extends State<ProviderSettingsPage> {
               label: model.displayName,
               onMove: (ids) => unawaited(_reorderModels(ids)),
               child: _ModelRow(
+                providerId: provider.id,
                 model: model,
                 draggable: shown.length > 1,
                 endpoint: switch (provider.protocolOf(model)) {
@@ -2098,6 +2133,13 @@ class _ProviderSettingsPageState extends State<ProviderSettingsPage> {
                 onEnabled: (value) => unawaited(
                   _save(_providerNow.withModel(model.copyWith(enabled: value))),
                 ),
+                onPickIcon: _follows || widget.workspace == null
+                    ? null
+                    : (anchor) => _toggleModelIconPicker(
+                        widget.workspace!,
+                        model,
+                        anchor,
+                      ),
                 onTest: () => unawaited(_testModels([model])),
                 // magpie's say of themselves what they are.
                 onEdit: _follows ? null : () => unawaited(_editModel(model)),
@@ -2391,17 +2433,20 @@ Map<String, String> parseHeaders(String text) => {
 /// what it can do, and its menu.
 class _ModelRow extends StatelessWidget {
   const _ModelRow({
+    required this.providerId,
     required this.model,
     this.draggable = false,
     this.endpoint,
     required this.test,
     required this.onEnabled,
+    this.onPickIcon,
     required this.onTest,
     this.onEdit,
     this.onDuplicate,
     this.onRemove,
   });
 
+  final String providerId;
   final ProviderModel model;
 
   /// Shows that it can be dragged to a new place (see [_DragRow]).
@@ -2411,6 +2456,7 @@ class _ModelRow extends StatelessWidget {
   final ProviderProtocol? endpoint;
   final _ModelTest? test;
   final ValueChanged<bool> onEnabled;
+  final ValueChanged<Rect>? onPickIcon;
   final VoidCallback onTest;
 
   /// Null, each, where the model is not the user's to change.
@@ -2431,7 +2477,15 @@ class _ModelRow extends StatelessWidget {
             semanticLabel: l10n.modelsEnableModel(model.displayName),
             onChanged: onEnabled,
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 6),
+          _ModelRowIcon(
+            providerId: providerId,
+            modelId: model.id,
+            enabled: model.enabled,
+            label: l10n.modelsIconChange,
+            onTap: onPickIcon,
+          ),
+          const SizedBox(width: 6),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -3251,6 +3305,71 @@ class _IconButton extends StatelessWidget {
                   size: 16,
                   color: SettingsColors.textPrimary,
                 ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ModelRowIcon extends StatelessWidget {
+  const _ModelRowIcon({
+    required this.providerId,
+    required this.modelId,
+    required this.enabled,
+    required this.label,
+    required this.onTap,
+  });
+
+  final String providerId;
+  final String modelId;
+  final bool enabled;
+  final String label;
+  final ValueChanged<Rect>? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = ModelIcon(
+      provider: providerId,
+      model: modelId,
+      size: 15,
+      color: enabled
+          ? SettingsColors.textPrimary
+          : SettingsColors.textSecondary,
+    );
+    final onTap = this.onTap;
+    if (onTap == null) {
+      return SizedBox.square(dimension: 24, child: Center(child: icon));
+    }
+    return IdeHover(
+      message: label,
+      excludeFromSemantics: true,
+      child: Semantics(
+        button: true,
+        label: label,
+        child: TapRegion(
+          groupId: ProjectIconPicker.tapRegion,
+          child: HoverBuilder(
+            cursor: SystemMouseCursors.click,
+            builder: (context, hovered) => GestureDetector(
+              onTap: () {
+                final box = context.findRenderObject() as RenderBox?;
+                if (box == null || !box.hasSize) return;
+                onTap(box.localToGlobal(Offset.zero) & box.size);
+              },
+              child: Container(
+                width: 24,
+                height: 24,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: hovered
+                      ? themeColors['toolbar.hoverBackground']
+                      : null,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: icon,
               ),
             ),
           ),

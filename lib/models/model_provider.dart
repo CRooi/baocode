@@ -170,6 +170,7 @@ class ProviderModel {
     this._kind,
     this.protocol,
     this.endpointUrl,
+    this.icon,
   });
 
   /// The efforts offered unless the model has its own: `none` turns its
@@ -249,6 +250,9 @@ class ProviderModel {
   /// upstream's ([ModelProvider.endpointOf]).
   final String? endpointUrl;
 
+  /// The icon picked for this model; null to detect from its name.
+  final ProjectIcon? icon;
+
   String get displayName => switch (label?.trim()) {
     final label? when label.isNotEmpty => label,
     _ => id,
@@ -301,6 +305,7 @@ class ProviderModel {
     ModelKind? Function()? kind,
     ProviderProtocol? Function()? protocol,
     String? Function()? endpointUrl,
+    ProjectIcon? Function()? icon,
   }) => ProviderModel(
     id: id ?? this.id,
     label: label == null ? this.label : label(),
@@ -316,6 +321,7 @@ class ProviderModel {
     endpointUrl: endpointUrl == null
         ? this.endpointUrl
         : ModelProvider._url(endpointUrl()),
+    icon: icon == null ? this.icon : icon(),
   );
 
   Map<String, Object?> toJson() => {
@@ -331,6 +337,7 @@ class ProviderModel {
     'kind': ?_kind?.id,
     'protocol': ?protocol?.id,
     'endpointUrl': ?endpointUrl,
+    'icon': ?icon?.toJson(),
   };
 
   static ProviderModel? fromJson(Object? json) {
@@ -367,6 +374,7 @@ class ProviderModel {
           .where((protocol) => protocol.id == json['protocol'])
           .firstOrNull,
       endpointUrl: ModelProvider._url(json['endpointUrl']),
+      icon: ProjectIcon.fromJson(json['icon']),
     );
   }
 
@@ -384,7 +392,8 @@ class ProviderModel {
       other.missing == missing &&
       other._kind == _kind &&
       other.protocol == protocol &&
-      other.endpointUrl == endpointUrl;
+      other.endpointUrl == endpointUrl &&
+      other.icon == icon;
 
   @override
   int get hashCode => Object.hash(
@@ -400,6 +409,7 @@ class ProviderModel {
     _kind,
     protocol,
     endpointUrl,
+    icon,
   );
 
   static bool _sameList<T>(List<T>? a, List<T>? b) {

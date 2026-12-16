@@ -177,8 +177,18 @@ class ProviderIconView extends StatelessWidget {
   );
 }
 
-/// Model [model]'s icon: its maker's logo, as its name says; else its
-/// upstream's ([provider], [builtinProviderId] for Claude Code's own).
+/// The icon a model shows: the one picked for it, else its maker's logo;
+/// null when it has neither (its upstream's icon shows then).
+ProjectIcon? modelIconOf(String modelId, {ProjectIcon? custom}) =>
+    custom ??
+    switch (ModelBrand.ofModel(modelId)) {
+      final brand? => BrandIcon(brand),
+      null => null,
+    };
+
+/// Model [model]'s icon: the one picked for it, else its maker's logo, as
+/// its name says; else its upstream's ([provider], [builtinProviderId] for
+/// Claude Code's own).
 class ModelIcon extends StatelessWidget {
   const ModelIcon({
     super.key,
@@ -194,10 +204,24 @@ class ModelIcon extends StatelessWidget {
   final Color? color;
 
   @override
-  Widget build(BuildContext context) => switch (provider == builtinProviderId
-      ? claudeLogo
-      : ModelBrand.ofModel(model)) {
-    final brand? => BrandLogo(brand, size: size, color: color),
-    null => ProviderIcon(provider, size: size, color: color),
-  };
+  Widget build(BuildContext context) {
+    if (provider == builtinProviderId) {
+      return BrandLogo(claudeLogo, size: size, color: color);
+    }
+    final providers = ModelProviders.current;
+    return ListenableBuilder(
+      listenable: providers,
+      builder: (context, _) {
+        final upstream = providers.provider(provider);
+        final picked = upstream?.model(model)?.icon;
+        if (picked != null) {
+          return ProviderIconView(icon: picked, size: size, color: color);
+        }
+        return switch (ModelBrand.ofModel(model)) {
+          final brand? => BrandLogo(brand, size: size, color: color),
+          null => ProviderIcon(provider, size: size, color: color),
+        };
+      },
+    );
+  }
 }

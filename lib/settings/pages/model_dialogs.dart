@@ -4,17 +4,22 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../chat/widgets/hover_builder.dart';
+import '../../icons/project_icon.dart';
+import '../../icons/project_icon_picker.dart';
 import '../../ide/ide_button.dart';
 import '../../ide/ide_hover.dart';
 import '../../ide/ide_input.dart';
 import '../../ide/ide_menu.dart';
 import '../../ide/ide_spinning.dart';
 import '../../l10n/l10n.dart';
+import '../../models/model_icons.dart';
 import '../../models/model_provider.dart';
 import '../../models/upstream.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/codicons.dart';
 import '../../theme/workbench_theme.dart' show themeColors;
+import '../../workspace/workspace.dart';
 import 'models_page.dart' show ModelsSettingsPage;
 import 'settings_dropdown.dart';
 
@@ -602,14 +607,19 @@ Future<ProviderModel?> showModelEditDialog(
   required ModelProvider provider,
   ProviderModel? model,
   ProviderModel? template,
+  Workspace? workspace,
 }) => showGeneralDialog<ProviderModel>(
   context: context,
   barrierDismissible: true,
   barrierLabel: context.l10n.commonDismiss,
   barrierColor: const Color(0x80000000),
   transitionDuration: Duration.zero,
-  pageBuilder: (context, _, _) =>
-      ModelEditDialog(provider: provider, model: model, template: template),
+  pageBuilder: (context, _, _) => ModelEditDialog(
+    provider: provider,
+    model: model,
+    template: template,
+    workspace: workspace,
+  ),
 );
 
 class ModelEditDialog extends StatefulWidget {
@@ -618,6 +628,7 @@ class ModelEditDialog extends StatefulWidget {
     required this.provider,
     this.model,
     this.template,
+    this.workspace,
   });
 
   final ModelProvider provider;
@@ -625,6 +636,7 @@ class ModelEditDialog extends StatefulWidget {
 
   /// What a model added is filled in as: one it is a copy of.
   final ProviderModel? template;
+  final Workspace? workspace;
 
   @override
   State<ModelEditDialog> createState() => _ModelEditDialogState();
@@ -669,6 +681,8 @@ class _ModelEditDialogState extends State<ModelEditDialog> {
   /// The model's own efforts and contexts; null for the defaults.
   late List<String>? _efforts = _start?.efforts;
   late List<int>? _contexts = _start?.contexts;
+  late final ValueNotifier<ProjectIcon?> _icon = ValueNotifier(_start?.icon);
+  final Object _iconOwner = Object();
   bool _tried = false;
 
   @override
@@ -679,10 +693,9 @@ class _ModelEditDialogState extends State<ModelEditDialog> {
         if (_tried) setState(() {});
       });
     }
-    // What it is for, as the name typed tells, until one is picked; and
-    // Gemini's per-model endpoint URL preview while the id changes.
     _id.addListener(() {
       if ((_kind == null ||
+              _icon.value == null ||
               (_protocol ?? widget.provider.protocol) ==
                   ProviderProtocol.gemini) &&
           !_tried) {
@@ -693,11 +706,32 @@ class _ModelEditDialogState extends State<ModelEditDialog> {
 
   @override
   void dispose() {
+    if (ProjectIconPicker.showsFor(_iconOwner)) ProjectIconPicker.close();
+    _icon.dispose();
     _id.dispose();
     _label.dispose();
     _context.dispose();
     _endpointUrl.dispose();
     super.dispose();
+  }
+
+  void _toggleIconPicker(Workspace workspace, Rect anchor) {
+    ProjectIconPicker.toggleFor(
+      context,
+      workspace: workspace,
+      target: IconPickerTarget(
+        icon: () => _icon.value,
+        setIcon: (icon) {
+          _icon.value = icon;
+          if (mounted) setState(() {});
+        },
+        changes: _icon,
+        site: providerSite(widget.provider),
+        brands: true,
+      ),
+      of: _iconOwner,
+      anchor: anchor,
+    );
   }
 
   bool get _adding => widget.model == null;
@@ -802,6 +836,7 @@ class _ModelEditDialogState extends State<ModelEditDialog> {
               kind: _keptKind,
               protocol: _keptProtocol,
               endpointUrl: _keptEndpointUrl,
+              icon: _icon.value,
             )
           : model.copyWith(
               label: () => label.isEmpty ? null : label,
@@ -812,6 +847,7 @@ class _ModelEditDialogState extends State<ModelEditDialog> {
               kind: () => _keptKind,
               protocol: () => _keptProtocol,
               endpointUrl: () => _keptEndpointUrl,
+              icon: () => _icon.value,
             ),
     );
   }
@@ -904,6 +940,21 @@ class _ModelEditDialogState extends State<ModelEditDialog> {
                 onSubmitted: (_) => _save(),
               ),
             ),
+            if (widget.workspace case final workspace?)
+              _field(
+                l10n.modelsIcon,
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: _ModelIconFieldButton(
+                    icon:
+                        modelIconOf(_id.text.trim(), custom: _icon.value) ??
+                        providerIconOf(widget.provider),
+                    site: providerSite(widget.provider),
+                    label: l10n.modelsIconChange,
+                    onTap: (anchor) => _toggleIconPicker(workspace, anchor),
+                  ),
+                ),
+              ),
             _field(
               l10n.modelsKind,
               Align(
@@ -1210,6 +1261,63 @@ class _OptionListState<T> extends State<_OptionList<T>> {
           ],
         ),
       ],
+    );
+  }
+}
+
+class _ModelIconFieldButton extends StatelessWidget {
+  const _ModelIconFieldButton({
+    required this.icon,
+    required this.site,
+    required this.label,
+    required this.onTap,
+  });
+
+  final ProjectIcon? icon;
+  final Uri? site;
+  final String label;
+  final ValueChanged<Rect> onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return IdeHover(
+      message: label,
+      excludeFromSemantics: true,
+      child: Semantics(
+        button: true,
+        label: label,
+        child: TapRegion(
+          groupId: ProjectIconPicker.tapRegion,
+          child: HoverBuilder(
+            cursor: SystemMouseCursors.click,
+            builder: (context, hovered) => GestureDetector(
+              onTap: () {
+                final box = context.findRenderObject() as RenderBox?;
+                if (box == null || !box.hasSize) return;
+                onTap(box.localToGlobal(Offset.zero) & box.size);
+              },
+              child: Container(
+                width: 32,
+                height: 28,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: hovered
+                      ? themeColors['toolbar.hoverBackground']
+                      : themeColors['input.background'],
+                  border: Border.all(color: themeColors['input.border']),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: ProviderIconView(
+                  icon: icon,
+                  site: site,
+                  size: 16,
+                  color: AppColors.text,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
