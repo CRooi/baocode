@@ -231,6 +231,27 @@ class MarkdownCodeBlock extends StatelessWidget {
       _CodeCard(code: code, language: language, onPreview: onPreview);
 }
 
+/// Provides the vertical sticky anchor for code block headers inside a
+/// scrolling container that may have a top fade or sticky overlay.
+class StickyCodeHeaderScope extends InheritedWidget {
+  const StickyCodeHeaderScope({
+    super.key,
+    required this.topInset,
+    this.repaint,
+    required super.child,
+  });
+
+  final ValueGetter<double> topInset;
+  final Listenable? repaint;
+
+  static StickyCodeHeaderScope? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<StickyCodeHeaderScope>();
+
+  @override
+  bool updateShouldNotify(StickyCodeHeaderScope oldWidget) =>
+      topInset != oldWidget.topInset || repaint != oldWidget.repaint;
+}
+
 /// A markdown quote, outlined without a fill: its [child] (the quote rendered)
 /// in it, the copy button over its corner copying [text].
 class MarkdownQuoteBlock extends StatefulWidget {
@@ -496,19 +517,41 @@ class _CodeCardState extends State<_CodeCard> with SidewaysWrap {
                     ),
                   ],
                 )
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _title(context),
-                    if (_expanded) ...[
-                      Divider(height: 1, thickness: 1, color: line),
-                      _body(),
-                    ],
-                  ],
-                ),
+              : _expanded
+              ? _buildStickyCard(context, background: background, line: line)
+              : _title(context),
         ),
       ),
+    );
+  }
+
+  Widget _buildStickyCard(
+    BuildContext context, {
+    required Color background,
+    required Color line,
+  }) {
+    final headerBackground = Color.alphaBlend(
+      background,
+      themeColors['editor.background'],
+    );
+    final scope = StickyCodeHeaderScope.maybeOf(context);
+    return _StickyHeaderBox(
+      scrollPosition: Scrollable.maybeOf(context)?.position,
+      extraRepaint: scope?.repaint,
+      stickyTop: scope?.topInset,
+      headerBackground: headerBackground,
+      header: ColoredBox(
+        color: headerBackground,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _title(context),
+            Divider(height: 1, thickness: 1, color: line),
+          ],
+        ),
+      ),
+      body: _body(),
     );
   }
 
@@ -1273,4 +1316,271 @@ class CodeBlockIconButton extends StatelessWidget {
       ),
     ),
   );
+}
+
+class _StickyHeaderBox extends MultiChildRenderObjectWidget {
+  _StickyHeaderBox({
+    required Widget header,
+    required Widget body,
+    required this.scrollPosition,
+    required this.extraRepaint,
+    required this.stickyTop,
+    required this.headerBackground,
+  }) : super(children: [header, body]);
+
+  final ScrollPosition? scrollPosition;
+  final Listenable? extraRepaint;
+  final ValueGetter<double>? stickyTop;
+  final Color headerBackground;
+
+  @override
+  _RenderStickyHeaderBox createRenderObject(BuildContext context) =>
+      _RenderStickyHeaderBox(
+        scrollPosition: scrollPosition,
+        extraRepaint: extraRepaint,
+        stickyTop: stickyTop,
+        headerBackground: headerBackground,
+      );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderStickyHeaderBox renderObject,
+  ) {
+    renderObject
+      ..scrollPosition = scrollPosition
+      ..extraRepaint = extraRepaint
+      ..stickyTop = stickyTop
+      ..headerBackground = headerBackground;
+  }
+}
+
+class _StickyHeaderParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderStickyHeaderBox extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _StickyHeaderParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _StickyHeaderParentData> {
+  _RenderStickyHeaderBox({
+    ScrollPosition? scrollPosition,
+    Listenable? extraRepaint,
+    ValueGetter<double>? stickyTop,
+    required Color headerBackground,
+  }) {
+    _scrollPosition = scrollPosition;
+    _extraRepaint = extraRepaint;
+    _stickyTop = stickyTop;
+    _headerBackground = headerBackground;
+  }
+
+  ScrollPosition? _scrollPosition;
+  set scrollPosition(ScrollPosition? value) {
+    if (_scrollPosition == value) return;
+    if (attached) _scrollPosition?.removeListener(_onScroll);
+    _scrollPosition = value;
+    if (attached) _scrollPosition?.addListener(_onScroll);
+    markNeedsPaint();
+  }
+
+  Listenable? _extraRepaint;
+  set extraRepaint(Listenable? value) {
+    if (_extraRepaint == value) return;
+    if (attached) _extraRepaint?.removeListener(_onScroll);
+    _extraRepaint = value;
+    if (attached) _extraRepaint?.addListener(_onScroll);
+    markNeedsPaint();
+  }
+
+  ValueGetter<double>? _stickyTop;
+  set stickyTop(ValueGetter<double>? value) {
+    if (_stickyTop == value) return;
+    _stickyTop = value;
+    markNeedsPaint();
+  }
+
+  late Color _headerBackground;
+  set headerBackground(Color value) {
+    if (_headerBackground == value) return;
+    _headerBackground = value;
+    markNeedsPaint();
+  }
+
+  void _onScroll() {
+    if (attached) markNeedsPaint();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _scrollPosition?.addListener(_onScroll);
+    _extraRepaint?.addListener(_onScroll);
+  }
+
+  @override
+  void detach() {
+    _scrollPosition?.removeListener(_onScroll);
+    _extraRepaint?.removeListener(_onScroll);
+    super.detach();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _StickyHeaderParentData) {
+      child.parentData = _StickyHeaderParentData();
+    }
+  }
+
+  RenderBox? get _header => firstChild;
+  RenderBox? get _body => firstChild == null ? null : childAfter(firstChild!);
+
+  @override
+  void performLayout() {
+    final header = _header;
+    final body = _body;
+    if (header == null || body == null) {
+      size = constraints.smallest;
+      return;
+    }
+    final width = constraints.hasBoundedWidth
+        ? constraints.maxWidth
+        : constraints.minWidth;
+    final childConstraints = BoxConstraints(
+      minWidth: width,
+      maxWidth: constraints.maxWidth,
+    );
+    header.layout(childConstraints, parentUsesSize: true);
+    body.layout(childConstraints, parentUsesSize: true);
+    (header.parentData! as _StickyHeaderParentData).offset = Offset.zero;
+    (body.parentData! as _StickyHeaderParentData).offset = Offset(
+      0,
+      header.size.height,
+    );
+    size = constraints.constrain(
+      Size(
+        math.max(header.size.width, body.size.width),
+        header.size.height + body.size.height,
+      ),
+    );
+  }
+
+  double _stickyOffset() {
+    final header = _header;
+    if (header == null || !attached || !hasSize) return 0;
+    if (RenderAbstractViewport.maybeOf(this) case final RenderBox viewport
+        when viewport.attached && viewport.hasSize) {
+      final topInViewport = MatrixUtils.transformPoint(
+        getTransformTo(viewport),
+        Offset.zero,
+      ).dy;
+      final targetTop = _stickyTop?.call() ?? 0.0;
+      if (topInViewport >= targetTop) return 0;
+      final maxDy = math.max(0.0, size.height - header.size.height);
+      return (targetTop - topInViewport).clamp(0.0, maxDy);
+    }
+    return 0;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final header = _header;
+    final body = _body;
+    if (header == null || body == null) return;
+    final bodyData = body.parentData! as _StickyHeaderParentData;
+    context.paintChild(body, offset + bodyData.offset);
+
+    final dy = _stickyOffset();
+    if (dy > 0) {
+      final targetTop = _stickyTop?.call() ?? 0.0;
+      final coverHeight = math.min(dy, targetTop);
+      if (coverHeight > 0) {
+        context.canvas.drawRect(
+          Rect.fromLTWH(
+            offset.dx,
+            offset.dy + dy - coverHeight,
+            size.width,
+            coverHeight + 0.5,
+          ),
+          Paint()..color = _headerBackground,
+        );
+      }
+    }
+    context.paintChild(header, offset + Offset(0, dy));
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    if (identical(child, _header)) {
+      final dy = _stickyOffset();
+      if (dy != 0) transform.translateByDouble(0.0, dy, 0.0, 1.0);
+      return;
+    }
+    final data = child.parentData! as _StickyHeaderParentData;
+    transform.translateByDouble(data.offset.dx, data.offset.dy, 0.0, 1.0);
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final header = _header;
+    final body = _body;
+    if (header != null) {
+      final dy = _stickyOffset();
+      final hitHeader = result.addWithPaintOffset(
+        offset: Offset(0, dy),
+        position: position,
+        hitTest: (result, transformed) =>
+            header.hitTest(result, position: transformed),
+      );
+      if (hitHeader) return true;
+    }
+    if (body != null) {
+      final bodyOffset = (body.parentData! as _StickyHeaderParentData).offset;
+      return result.addWithPaintOffset(
+        offset: bodyOffset,
+        position: position,
+        hitTest: (result, transformed) =>
+            body.hitTest(result, position: transformed),
+      );
+    }
+    return false;
+  }
+
+  @override
+  double computeMinIntrinsicWidth(double height) {
+    final header = _header;
+    final body = _body;
+    if (header == null || body == null) return 0;
+    return math.max(
+      header.getMinIntrinsicWidth(height),
+      body.getMinIntrinsicWidth(height),
+    );
+  }
+
+  @override
+  double computeMaxIntrinsicWidth(double height) {
+    final header = _header;
+    final body = _body;
+    if (header == null || body == null) return 0;
+    return math.max(
+      header.getMaxIntrinsicWidth(height),
+      body.getMaxIntrinsicWidth(height),
+    );
+  }
+
+  @override
+  double computeMinIntrinsicHeight(double width) {
+    final header = _header;
+    final body = _body;
+    if (header == null || body == null) return 0;
+    return header.getMinIntrinsicHeight(width) +
+        body.getMinIntrinsicHeight(width);
+  }
+
+  @override
+  double computeMaxIntrinsicHeight(double width) {
+    final header = _header;
+    final body = _body;
+    if (header == null || body == null) return 0;
+    return header.getMaxIntrinsicHeight(width) +
+        body.getMaxIntrinsicHeight(width);
+  }
 }

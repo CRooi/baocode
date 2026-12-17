@@ -49,6 +49,7 @@ import 'user_message_style.dart';
 import 'chat_display_settings.dart';
 import 'widgets/chat_item_view.dart';
 import 'widgets/chat_minimap.dart';
+import 'widgets/code_citation.dart' show StickyCodeHeaderScope;
 import 'widgets/edge_fade_mask.dart';
 import 'widgets/own_selection.dart';
 import 'widgets/content_image.dart' show ChatImage, ChatImages;
@@ -3401,6 +3402,12 @@ class _ChatHistoryViewState extends State<ChatHistoryView>
     return top + sticky.size.height - _stickyFade;
   }
 
+  double _codeHeaderStickyTop() {
+    final cover = _stickyCover();
+    if (cover != null && cover > 0) return cover + _stickyFade;
+    return _contentAbove ? 16.0 : 0.0;
+  }
+
   Widget _buildSticky(int index) {
     final item = _feed.itemAt(index) as UserMessageItem;
     final repaint = Listenable.merge([_scrollController, _editorMoved]);
@@ -4344,57 +4351,66 @@ class _ChatHistoryViewState extends State<ChatHistoryView>
                                   child: ScrollConfiguration(
                                     behavior: ScrollConfiguration.of(context)
                                         .copyWith(scrollbars: false),
-                                    child: ChatFindScope(
-                                      find: _find,
-                                      child: _BeforeLayout(
-                                        key: _listKey,
-                                        onLayout: _forgetRowsLaidOut,
-                                        child: SuperListView.builder(
-                                          controller: _scrollController,
-                                          listController: _listController,
-                                          itemCount: _rows.length,
-                                          // Rows come and go before others
-                                          // (folds opening and closing):
-                                          // each keeps its own.
-                                          findChildIndexCallback: (key) =>
-                                              switch (key) {
-                                                ValueKey<int>(:final value)
-                                                    when _rows.isNotEmpty &&
-                                                        _rows[_rowOf(value)] ==
-                                                            value =>
-                                                  _rowOf(value),
-                                                _ => null,
-                                              },
-                                          extentEstimation: _estimateExtent,
-                                          cacheExtent: _cache,
-                                          padding: EdgeInsets.fromLTRB(
-                                            _gutter,
-                                            _chatTopPadding +
-                                                (_earlierRoom
-                                                    ? _earlierBarHeight
-                                                    : 0),
-                                            _gutter,
-                                            _chatBottomPadding,
+                                    child: StickyCodeHeaderScope(
+                                      topInset: _codeHeaderStickyTop,
+                                      repaint: _editorMoved,
+                                      child: ChatFindScope(
+                                        find: _find,
+                                        child: _BeforeLayout(
+                                          key: _listKey,
+                                          onLayout: _forgetRowsLaidOut,
+                                          child: SuperListView.builder(
+                                            controller: _scrollController,
+                                            listController: _listController,
+                                            itemCount: _rows.length,
+                                            // Rows come and go before others
+                                            // (folds opening and closing):
+                                            // each keeps its own.
+                                            findChildIndexCallback: (key) =>
+                                                switch (key) {
+                                                  ValueKey<int>(:final value)
+                                                      when _rows.isNotEmpty &&
+                                                          _rows[_rowOf(
+                                                                value,
+                                                              )] ==
+                                                              value =>
+                                                    _rowOf(value),
+                                                  _ => null,
+                                                },
+                                            extentEstimation: _estimateExtent,
+                                            cacheExtent: _cache,
+                                            padding: EdgeInsets.fromLTRB(
+                                              _gutter,
+                                              _chatTopPadding +
+                                                  (_earlierRoom
+                                                      ? _earlierBarHeight
+                                                      : 0),
+                                              _gutter,
+                                              _chatBottomPadding,
+                                            ),
+                                            itemBuilder: (context, row) {
+                                              final index = _rows[row];
+                                              return KeyedSubtree(
+                                                key: ValueKey(index),
+                                                child:
+                                                    _isHidden(index) &&
+                                                        index !=
+                                                            _editingIndex &&
+                                                        widget.after?.call(
+                                                              index,
+                                                            ) ==
+                                                            null
+                                                    ? _hiddenRow(index)
+                                                    : _row(
+                                                        index,
+                                                        gap: _gapBefore(index),
+                                                        child: _buildItem(
+                                                          index,
+                                                        ),
+                                                      ),
+                                              );
+                                            },
                                           ),
-                                          itemBuilder: (context, row) {
-                                            final index = _rows[row];
-                                            return KeyedSubtree(
-                                              key: ValueKey(index),
-                                              child:
-                                                  _isHidden(index) &&
-                                                      index != _editingIndex &&
-                                                      widget.after?.call(
-                                                            index,
-                                                          ) ==
-                                                          null
-                                                  ? _hiddenRow(index)
-                                                  : _row(
-                                                      index,
-                                                      gap: _gapBefore(index),
-                                                      child: _buildItem(index),
-                                                    ),
-                                            );
-                                          },
                                         ),
                                       ),
                                     ),
